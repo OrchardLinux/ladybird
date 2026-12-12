@@ -5039,6 +5039,9 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
                     if (auto focus_target = focus_candidate_for_position(read, visual_viewport_position))
                         DOM::RustFFI::rust_html_run_focusing_steps(focus_target.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Click, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
+                    // INTEROP: As for a click, a tap without a focusable target focuses the document's viewport.
+                    else
+                        DOM::RustFFI::rust_html_run_focusing_steps(document.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
                 }
                 if (m_navigable->active_document() != document)
                     return EventResult::Handled;
@@ -5058,6 +5061,9 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                 document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
                 if (auto focus_target = focus_candidate_for_position(read, visual_viewport_position))
                     DOM::RustFFI::rust_html_run_focusing_steps(focus_target.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Click, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
+                // INTEROP: As for a click, a press without a focusable target focuses the document's viewport.
+                else
+                    DOM::RustFFI::rust_html_run_focusing_steps(document.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
             }
         }
         if (m_navigable->active_document() != document)
