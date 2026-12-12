@@ -28,6 +28,9 @@ vcpkg_cmake_configure(
     OPTIONS
         ${FEATURE_OPTIONS}
         -DMI_USE_CXX=ON
+        # mimalloc builds for ARMv8.1 on arm64 unless told not to, and its inlined atomics would then stop the
+        # allocator, and with it every process, on an ARMv8.0 chip.
+        -DMI_NO_OPT_ARCH=ON
         -DMI_BUILD_OBJECT=OFF
         -DMI_BUILD_TESTS=OFF
         -DMI_BUILD_STATIC=${MI_BUILD_STATIC}

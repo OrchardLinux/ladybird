@@ -63,8 +63,10 @@ if (LADYBIRD_BASELINE_CPU_TARGET)
         add_cxx_compile_options(-mcpu=apple-m1)
         set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=apple-m1)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        add_cxx_compile_options(-march=armv8.2-a)
-        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-feature=+v8.2a)
+        # ARMv8.0, so the binaries also run on the chips before ARMv8.1's atomics, such as Apple's A9 and A10. Atomics
+        # still use the newer instructions where the chip has them, through the compiler's outline atomics.
+        add_cxx_compile_options(-march=armv8-a)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-feature=+v8a)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         # Keep distributed binaries usable on SSE4.2/POPCNT machines without AVX or BMI.
         add_cxx_compile_options(-march=x86-64-v2)
