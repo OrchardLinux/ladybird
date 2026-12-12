@@ -236,6 +236,12 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
             is_allowed |= is_one_of(entry.name, camera_names);
         if (uses_gpu_driver) {
             is_allowed |= starts_with_one_of(entry.name, gpu_prefixes);
+            // Mesa's PowerVR Vulkan driver is not conformant yet and shows its devices only with
+            // PVR_I_WANT_A_BROKEN_VULKAN_DRIVER set. It is passed on to the GPU's processes only where painting on the
+            // GPU is forced on (--force-enable-features=gpu_painting), as the driver comes along.
+            if (entry.name.starts_with("PVR_"sv) && Application::is_initialized()
+                && Application::the().feature_overrides().force_enabled.contains(PlatformFeatures::Feature::GpuPainting))
+                is_allowed = true;
             is_allowed &= !starts_with_one_of(entry.name, driver_shader_cache_prefixes);
         }
         if (is_allowed)
