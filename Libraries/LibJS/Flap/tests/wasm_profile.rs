@@ -478,9 +478,12 @@ handler Fallback() @fallback {
     for expected in [
         "add x9, x",
         ", #4\n",
-        "casal w",
-        "swpalb w",
-        "ldaddal x",
+        "ldaxr w10, [x9]\n    eor w17, w10, w16\n",
+        "stlxr w17, w",
+        "ldaxrb w10, [x",
+        "stlxrb w17, w",
+        "ldaxr x10, [x9]\n    add x16, x10, x",
+        "stlxr w17, x16, [x9]\n",
         "ldarh w",
         "dmb ish",
     ] {
