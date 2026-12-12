@@ -50,6 +50,7 @@ enum class ThemePreference : u8 {
 // The colors of the browser's own tabs, toolbars and menus. Each theme is made from one or two base colors.
 #define ENUMERATE_COLOR_THEMES(X) \
     X(Neutral, "neutral")         \
+    X(Desktop, "desktop")         \
     X(Harbor, "harbor")           \
     X(Glacier, "glacier")         \
     X(Lagoon, "lagoon")           \

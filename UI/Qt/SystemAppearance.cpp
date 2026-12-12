@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/ByteString.h>
+#include <AK/Function.h>
 #include <AK/HashTable.h>
 #include <AK/Platform.h>
 #include <AK/kmalloc.h>
@@ -16,7 +17,9 @@
 #include <QAccessibilityHints>
 #include <QApplication>
 #include <QFont>
+#include <QPalette>
 #include <QStyleHints>
+#include <QTimer>
 #include <QWidget>
 
 #if defined(AK_OS_LINUX)
@@ -47,6 +50,37 @@ static void notify_widgets_of_palette_change()
     }
 }
 
+// Watches for the platform palette to change, which happens when the platform theme reads new colors from the desktop.
+class PlatformPaletteWatcher final : public QObject {
+public:
+    PlatformPaletteWatcher(QObject* parent, Function<void()> on_change)
+        : QObject(parent)
+        , m_on_change(move(on_change))
+        , m_palette_key(QGuiApplication::palette().cacheKey())
+    {
+    }
+
+    // NB: A platform theme that reloads the desktop's colors, such as qtengine, posts a theme change to every widget
+    //     and the application then takes the new palette; which of these events reaches the application object itself
+    //     depends on the platform theme, so any of them, to any object, is checked against the palette.
+    virtual bool eventFilter(QObject*, QEvent* event) override
+    {
+        if (event->type() != QEvent::ApplicationPaletteChange && event->type() != QEvent::ThemeChange && event->type() != QEvent::PaletteChange)
+            return false;
+        auto palette_key = QGuiApplication::palette().cacheKey();
+        if (palette_key == m_palette_key)
+            return false;
+        m_palette_key = palette_key;
+        // NB: Qt is still handing the new palette to the widgets, so the chrome restyles once it is done.
+        QTimer::singleShot(0, this, [this] { m_on_change(); });
+        return false;
+    }
+
+private:
+    Function<void()> m_on_change;
+    qint64 m_palette_key { 0 };
+};
+
 SystemAppearance::SystemAppearance()
 {
     m_prefers_dark = query_system_prefers_dark();
@@ -66,6 +100,17 @@ SystemAppearance::SystemAppearance()
     // Pages that follow the system's contrast preference learn of the change too.
     QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::contrastPreferenceChanged, this, &SystemAppearance::contrast_changed);
     observe_platform_changes();
+
+    // The Desktop color theme takes the chrome's colors from the platform palette, so the chrome restyles when that
+    // palette changes, as it does when the color theme changes.
+    // Where the platform reports no color scheme, the palette also decides the appearance, so websites look again.
+    qApp->installEventFilter(new PlatformPaletteWatcher(this, [this] {
+        update();
+        if (m_color_theme != WebView::ColorTheme::Desktop && QGuiApplication::styleHints()->colorScheme() != Qt::ColorScheme::Unknown)
+            return;
+        notify_widgets_of_palette_change();
+        emit interface_appearance_changed();
+    }));
 }
 
 void SystemAppearance::update()
@@ -134,7 +179,12 @@ bool SystemAppearance::query_system_prefers_dark() const
     //        color scheme, Qt reports the override, so we keep the appearance we last saw from the system.
     if (m_interface_theme != WebView::ThemePreference::System)
         return m_prefers_dark;
-    return QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    auto color_scheme = QGuiApplication::styleHints()->colorScheme();
+    if (color_scheme != Qt::ColorScheme::Unknown)
+        return color_scheme == Qt::ColorScheme::Dark;
+    // NB: Some platform themes, such as qtengine, give the desktop's palette but no color scheme. Its window color then
+    //     says which appearance the desktop has, as it does for the chrome (see Theme::is_dark()).
+    return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
 }
 
 #    if defined(AK_OS_LINUX)

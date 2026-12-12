@@ -244,6 +244,7 @@ static ColorThemeDefinition color_theme_definition(WebView::ColorTheme theme)
 
     switch (theme) {
     case WebView::ColorTheme::Neutral:
+    case WebView::ColorTheme::Desktop:
         return {};
     case WebView::ColorTheme::Harbor:
         return from_base_color(0x2f6fd6);
@@ -343,18 +344,94 @@ static ChromeColors s_dark_chrome = dark_chrome;
 static PanelColors s_light_panel = light_panel;
 static PanelColors s_dark_panel = dark_panel;
 
+// The Desktop color theme paints the chrome in the colors of the desktop's palette, which the platform theme reads from
+// the desktop's settings: the toolbar in its window color, the tab strip a shade deeper, and text, icons and the accent
+// in its own colors. Everything else is derived from the neutral theme of the same appearance.
+static WebView::ColorTheme s_color_theme_choice { WebView::ColorTheme::Neutral };
+static qint64 s_desktop_palette_key { -1 };
+
+static QColor blend(QColor const& from, QColor const& to, double amount)
+{
+    return QColor::fromRgbF(
+        static_cast<float>(from.redF() + (to.redF() - from.redF()) * amount),
+        static_cast<float>(from.greenF() + (to.greenF() - from.greenF()) * amount),
+        static_cast<float>(from.blueF() + (to.blueF() - from.blueF()) * amount));
+}
+
+static void apply_desktop_palette(QPalette const& palette)
+{
+    auto background = palette.color(QPalette::Active, QPalette::Window);
+    auto foreground = palette.color(QPalette::Active, QPalette::WindowText);
+    auto accent_color = palette.color(QPalette::Active, QPalette::Highlight);
+    bool dark = background.lightness() < 128;
+    auto deeper = blend(background, Qt::black, dark ? 0.25 : 0.05);
+
+    auto chrome_colors = dark ? dark_chrome : light_chrome;
+    chrome_colors.toolbar = background;
+    chrome_colors.strip = deeper;
+    chrome_colors.sidebar = deeper;
+    chrome_colors.field = blend(background, foreground, 0.08);
+    chrome_colors.field_focused = blend(background, foreground, 0.04);
+    chrome_colors.text = foreground;
+    chrome_colors.muted = blend(foreground, background, 0.45);
+    chrome_colors.icon = foreground;
+    chrome_colors.disabled = blend(foreground, background, 0.65);
+    chrome_colors.hover = blend(background, foreground, 0.10);
+    chrome_colors.strip_hover = blend(deeper, foreground, 0.10);
+    chrome_colors.separator = blend(deeper, foreground, 0.18);
+    chrome_colors.divider = blend(background, foreground, 0.14);
+    chrome_colors.frame = chrome_colors.divider;
+    s_light_chrome = chrome_colors;
+    s_dark_chrome = chrome_colors;
+
+    auto panel_colors = dark ? dark_panel : light_panel;
+    panel_colors.surface = background;
+    panel_colors.text = foreground;
+    panel_colors.body = foreground;
+    panel_colors.muted = chrome_colors.muted;
+    panel_colors.shortcut = chrome_colors.muted;
+    panel_colors.separator = blend(background, foreground, 0.18);
+    panel_colors.separator_soft = blend(background, foreground, 0.10);
+    panel_colors.control = blend(background, foreground, 0.10);
+    panel_colors.pressed = blend(background, foreground, 0.18);
+    panel_colors.page = deeper;
+    panel_colors.edge = blend(background, foreground, 0.22);
+    panel_colors.link = accent_color;
+    panel_colors.information = accent_color;
+    s_light_panel = panel_colors;
+    s_dark_panel = panel_colors;
+
+    s_color_theme = ColorThemeDefinition { .tint = {}, .accent = accent_color };
+}
+
+// NB: The platform theme changes the palette when the desktop's colors change, so it is read again whenever it is new.
+static void refresh_desktop_colors()
+{
+    if (s_color_theme_choice != WebView::ColorTheme::Desktop)
+        return;
+    auto palette = QGuiApplication::palette();
+    if (palette.cacheKey() == s_desktop_palette_key)
+        return;
+    s_desktop_palette_key = palette.cacheKey();
+    apply_desktop_palette(palette);
+}
+
 void set_color_theme(WebView::ColorTheme theme)
 {
+    s_color_theme_choice = theme;
+    s_desktop_palette_key = -1;
     s_color_theme = color_theme_definition(theme);
     s_light_chrome = derive_chrome(light_chrome, s_color_theme.tint, SURFACE_TINT_SATURATION);
     s_dark_chrome = derive_chrome(dark_chrome, s_color_theme.tint, s_color_theme.dark_surface_saturation);
     s_light_panel = derive_panel(light_panel, s_color_theme.tint, SURFACE_TINT_SATURATION);
     s_dark_panel = derive_panel(dark_panel, s_color_theme.tint, s_color_theme.dark_surface_saturation);
+    refresh_desktop_colors();
 }
 
 // NB: With increased contrast, the chrome stays neutral whatever the color theme.
 ChromeColors const& chrome()
 {
+    refresh_desktop_colors();
     if (has_increased_contrast())
         return is_dark() ? dark_increased_contrast_chrome : light_increased_contrast_chrome;
     return is_dark() ? s_dark_chrome : s_light_chrome;
@@ -425,6 +502,7 @@ QPalette interface_palette(QPalette palette)
 
 PanelColors const& panel()
 {
+    refresh_desktop_colors();
     return is_dark() ? s_dark_panel : s_light_panel;
 }
 
