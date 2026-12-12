@@ -167,8 +167,21 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     // Push-based IME state (ViewImplementation::set_input_method_state) must nudge Qt to re-query inputMethodQuery().
     // Without that, the platform IME keeps the stale first-keystroke caret and surrounding text — and composition stops
     // after one character.
+    // NB: Qt asks whether input is enabled at all only when told so, and the platform input method (on Wayland, the
+    //     text-input protocol, which on-screen keyboards follow) is enabled for the page only once it is: a field that
+    //     gains or loses the focus tells it, as well as where the caret is.
     on_input_method_state_change = [this] {
-        updateMicroFocus();
+        auto enabled = input_method_state().is_enabled;
+        if (enabled == m_input_method_was_enabled) {
+            updateMicroFocus();
+            return;
+        }
+        m_input_method_was_enabled = enabled;
+        QGuiApplication::inputMethod()->update(Qt::ImEnabled | Qt::ImHints | Qt::ImQueryInput);
+        if (enabled && hasFocus())
+            QGuiApplication::inputMethod()->show();
+        else if (!enabled)
+            QGuiApplication::inputMethod()->hide();
     };
 
     setMouseTracking(true);

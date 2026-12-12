@@ -331,6 +331,7 @@ private:
 
     Optional<ByteString> m_tooltip_text;
     QTimer m_tooltip_hover_timer;
+    bool m_input_method_was_enabled { false };
 
     Gfx::IntSize m_viewport_size;
     bool m_viewport_push_pending { false };
