@@ -94,6 +94,8 @@ WaylandPageSurface::~WaylandPageSurface()
 {
     on_backing_store_released = nullptr;
     on_ready_to_present = nullptr;
+    if (m_frame_callback)
+        wl_callback_destroy(m_frame_callback);
     destroy_subsurface();
 
     for (auto& buffer : m_buffers) {
@@ -421,6 +423,25 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     if (!ensure_subsurface(parent))
         return PresentResult::Pending;
 
+    // NB: One frame per refresh of the display: a frame committed while the last one is not on screen yet replaces it
+    //     before it is shown, and the next refresh gets none, which made animations stutter. The newest frame waits
+    //     for the compositor to show the last one instead. Without an answer (a hidden window) it waits 50 ms at most.
+    if (m_frame_callback && m_is_attached && !would_change_placement(frame)) {
+        if (MonotonicTime::now() - m_frame_requested_at < AK::Duration::from_milliseconds(50)) {
+            if (!m_presents_when_shown) {
+                m_presents_when_shown = true;
+                QTimer::singleShot(50, this, [this] {
+                    if (!exchange(m_presents_when_shown, false))
+                        return;
+                    if (on_ready_to_present)
+                        on_ready_to_present();
+                });
+            }
+            return PresentResult::Pending;
+        }
+        wl_callback_destroy(exchange(m_frame_callback, nullptr));
+    }
+
     // NB: The browser window's layout places the view several times for one resize, mostly at the same place.
     if (!frame.has_new_content && m_is_attached && m_presented_buffer == buffer && !would_change_placement(frame)) {
         m_position_needs_parent_commit = false;
@@ -444,6 +465,13 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
 
     wl_surface_attach(m_surface, buffer->buffer, 0, 0);
     wl_surface_damage_buffer(m_surface, 0, 0, INT32_MAX, INT32_MAX);
+    // NB: The compositor answers when it shows this frame, and the next one waits for that (see above).
+    if (!m_frame_callback) {
+        static wl_callback_listener const frame_listener { .done = frame_done };
+        m_frame_callback = wl_surface_frame(m_surface);
+        wl_callback_add_listener(m_frame_callback, &frame_listener, this);
+        m_frame_requested_at = MonotonicTime::now();
+    }
     wl_surface_commit(m_surface);
     ++m_commit_count;
     buffer->is_held_by_compositor = true;
@@ -454,8 +482,21 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     return PresentResult::Presented;
 }
 
+void WaylandPageSurface::frame_done(void* data, wl_callback* callback, u32)
+{
+    auto& surface = *static_cast<WaylandPageSurface*>(data);
+    wl_callback_destroy(callback);
+    surface.m_frame_callback = nullptr;
+    if (exchange(surface.m_presents_when_shown, false) && surface.on_ready_to_present)
+        surface.on_ready_to_present();
+}
+
 void WaylandPageSurface::hide()
 {
+    // NB: A surface without a buffer is not shown, so the compositor would not answer a frame request.
+    if (m_frame_callback)
+        wl_callback_destroy(exchange(m_frame_callback, nullptr));
+    m_presents_when_shown = false;
     if (!m_is_attached)
         return;
     wl_surface_attach(m_surface, nullptr, 0, 0);

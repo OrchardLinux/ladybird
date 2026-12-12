@@ -9,6 +9,7 @@
 #include <AK/Function.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
+#include <AK/Time.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/Forward.h>
@@ -26,6 +27,7 @@ class QImage;
 class QWindow;
 
 struct wl_buffer;
+struct wl_callback;
 struct wl_compositor;
 struct wl_shm;
 struct wl_subcompositor;
@@ -163,6 +165,7 @@ private:
     static void buffer_failed(void*, zwp_linux_buffer_params_v1*);
     static void buffer_released(void*, wl_buffer*);
     static void overlay_buffer_released(void*, wl_buffer*);
+    static void frame_done(void*, wl_callback*, u32);
 
     Globals m_globals;
     wl_surface* m_surface { nullptr };
@@ -181,6 +184,9 @@ private:
     bool m_is_synchronized { false };
     bool m_is_attached { false };
     u64 m_commit_count { 0 };
+    wl_callback* m_frame_callback { nullptr };
+    MonotonicTime m_frame_requested_at;
+    bool m_presents_when_shown { false };
 
     Vector<NonnullOwnPtr<Buffer>> m_buffers;
 
