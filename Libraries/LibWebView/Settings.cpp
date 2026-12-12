@@ -12,6 +12,8 @@
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
 #include <AK/Utf16String.h>
+#include <LibCore/Environment.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/StandardPaths.h>
 #include <LibURL/InternalURLs.h>
@@ -761,6 +763,42 @@ void Settings::apply_changes(JsonObject& settings, JsonObject const& changes)
     });
 }
 
+// The settings in OVERRIDES over those in BASE, object by object: a setting the profile names wins, the rest stay.
+static JsonObject merge_settings(JsonObject base, JsonObject const& overrides)
+{
+    overrides.for_each_member([&](auto const& key, JsonValue const& value) {
+        auto existing = base.get(key);
+        if (value.is_object() && existing.has_value() && existing->is_object())
+            base.set(key, merge_settings(existing->as_object(), value.as_object()));
+        else
+            base.set(key, value);
+    });
+    return base;
+}
+
+// Settings a distribution or an administrator gives every profile, as the profile's own Settings.json is laid out, in
+// Ladybird/Settings.json under the first of $XDG_CONFIG_DIRS (default /etc/xdg) that has one.
+static Optional<JsonObject> system_default_settings()
+{
+    auto directories = Core::Environment::get("XDG_CONFIG_DIRS"sv).value_or({});
+    if (directories.is_empty())
+        directories = "/etc/xdg"sv;
+    for (auto directory : directories.split_view(':')) {
+        if (directory.is_empty())
+            continue;
+        auto path = ByteString::formatted("{}/Ladybird/Settings.json", directory);
+        if (!FileSystem::exists(path))
+            continue;
+        auto json = read_json_file(path);
+        if (json.is_error()) {
+            warnln("Unable to read Ladybird's system settings {}: {}", path, json.error());
+            return {};
+        }
+        return json.release_value();
+    }
+    return {};
+}
+
 Settings Settings::create(ByteString settings_path, Vector<String> platform_languages)
 {
     Settings settings { move(settings_path) };
@@ -777,13 +815,23 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
         settings.m_languages = move(languages);
     }
 
+    auto system_settings = system_default_settings();
+
     auto settings_json = read_json_file(settings.m_settings_path);
     if (settings_json.is_error()) {
+        // A new profile has none: it starts from the system's settings.
+        if (!FileSystem::exists(settings.m_settings_path) && system_settings.has_value()) {
+            settings.load_from_json(system_settings.release_value());
+            return settings;
+        }
         warnln("Unable to read Ladybird settings: {}", settings_json.error());
         return settings;
     }
 
-    settings.load_from_json(settings_json.value());
+    if (system_settings.has_value())
+        settings.load_from_json(merge_settings(system_settings.release_value(), settings_json.value()));
+    else
+        settings.load_from_json(settings_json.value());
 
     return settings;
 }
