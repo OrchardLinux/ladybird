@@ -59,6 +59,11 @@ fn v(register: PhysicalRegister, suffix: &'static str) -> Part {
     Part::Register("v", suffix, register)
 }
 
+/// The view of a general purpose register that an access of `width` uses: w up to 32 bits, x for 64.
+fn w_or_x(width: crate::intrinsic::IntegerWidth, register: PhysicalRegister) -> Part {
+    if width == crate::intrinsic::IntegerWidth::U64 { x(register) } else { w(register) }
+}
+
 fn table(register: PhysicalRegister) -> Part {
     Part::Register("{v", ".16b}", register)
 }
@@ -380,11 +385,9 @@ pub(crate) fn finalize_atomic(
 ) -> Result<(), CompileError> {
     use crate::intrinsic::IntegerWidth;
     let width = operation.width();
-    let (suffix, gpr): (&'static str, fn(PhysicalRegister) -> Part) = match width {
-        IntegerWidth::U8 => ("b", w),
-        IntegerWidth::U16 => ("h", w),
-        IntegerWidth::U32 => ("", w),
-        IntegerWidth::U64 => ("", x),
+    let gpr: fn(PhysicalRegister) -> Part = match width {
+        IntegerWidth::U8 | IntegerWidth::U16 | IntegerWidth::U32 => w,
+        IntegerWidth::U64 => x,
     };
     if operation.kind() == AtomicOperationKind::Fence {
         instruction(emit, "dmb", &[Part::Literal("ish")]);
@@ -422,7 +425,18 @@ pub(crate) fn finalize_atomic(
         X9
     };
     let memory = Part::Register("[x", "]", base);
-    // The acquire-release forms make every atomic access sequentially consistent with the others.
+    // J171 build: ARMv8.0 CPUs (Apple A10 and older) have no LSE atomics, so the read-modify-writes are
+    // load-acquire-exclusive / store-release-exclusive loops, which every AArch64 CPU runs and which are as
+    // sequentially consistent as the acquire-release LSE forms. x10 holds the old value, x16 the value to store and
+    // w17 the store's status: x9 and x10 are the expansion scratch, and the allocator never hands out x16 and x17.
+    use crate::intrinsic::ZeroCondition;
+    use crate::target::registers::aarch64::{X16, X17};
+    let (load_exclusive, store_exclusive) = match width {
+        IntegerWidth::U8 => ("ldaxrb", "stlxrb"),
+        IntegerWidth::U16 => ("ldaxrh", "stlxrh"),
+        _ => ("ldaxr", "stlxr"),
+    };
+    let status_width = IntegerWidth::U32;
     match operation.kind() {
         AtomicOperationKind::Load => {
             let mnemonic = match width {
@@ -433,25 +447,49 @@ pub(crate) fn finalize_atomic(
             instruction(emit, mnemonic, &[gpr(destination), memory]);
         }
         AtomicOperationKind::CompareExchange => {
+            // casal compares the low bytes of the expected value at the access width; keep just those in x16.
             let replacement = operands.physical_register(2);
-            let mnemonic = match suffix {
-                "b" => "casalb",
-                "h" => "casalh",
-                _ => "casal",
-            };
-            instruction(emit, mnemonic, &[gpr(destination), gpr(replacement), memory]);
+            match width {
+                IntegerWidth::U8 => instruction(emit, "and", &[w(X16), w(destination), Part::HexImmediate(0xff)]),
+                IntegerWidth::U16 => {
+                    instruction(emit, "and", &[w(X16), w(destination), Part::HexImmediate(0xffff)])
+                }
+                _ => instruction(emit, "mov", &[gpr(X16), gpr(destination)]),
+            }
+            let retry = emit.unique_label("atomic_cas_retry");
+            let done = emit.unique_label("atomic_cas_done");
+            emit!(emit.output, Aarch64; Opcode::Label => [label retry.clone()];);
+            instruction(emit, load_exclusive, &[w_or_x(width, X10), memory]);
+            instruction(emit, "eor", &[gpr(X17), gpr(X10), gpr(X16)]);
+            emit!(emit.output, Aarch64;
+                Opcode::CompareAndBranchZero { width: status_width, condition: ZeroCondition::NonZero }
+                    => [register X17, label done.clone()];
+            );
+            instruction(emit, store_exclusive, &[w(X17), gpr(replacement), memory]);
+            emit!(emit.output, Aarch64;
+                Opcode::CompareAndBranchZero { width: status_width, condition: ZeroCondition::NonZero }
+                    => [register X17, label retry];
+            );
+            emit!(emit.output, Aarch64; Opcode::Label => [label done];);
+            instruction(emit, "mov", &[gpr(destination), gpr(X10)]);
         }
         AtomicOperationKind::Exchange | AtomicOperationKind::FetchAdd => {
             let exchange = operation.kind() == AtomicOperationKind::Exchange;
-            let mnemonic = match (exchange, suffix) {
-                (true, "b") => "swpalb",
-                (true, "h") => "swpalh",
-                (true, _) => "swpal",
-                (false, "b") => "ldaddalb",
-                (false, "h") => "ldaddalh",
-                (false, _) => "ldaddal",
+            let retry = emit.unique_label("atomic_rmw_retry");
+            emit!(emit.output, Aarch64; Opcode::Label => [label retry.clone()];);
+            instruction(emit, load_exclusive, &[w_or_x(width, X10), memory]);
+            let stored = if exchange {
+                destination
+            } else {
+                instruction(emit, "add", &[gpr(X16), gpr(X10), gpr(destination)]);
+                X16
             };
-            instruction(emit, mnemonic, &[gpr(destination), gpr(destination), memory]);
+            instruction(emit, store_exclusive, &[w(X17), gpr(stored), memory]);
+            emit!(emit.output, Aarch64;
+                Opcode::CompareAndBranchZero { width: status_width, condition: ZeroCondition::NonZero }
+                    => [register X17, label retry];
+            );
+            instruction(emit, "mov", &[gpr(destination), gpr(X10)]);
         }
         AtomicOperationKind::Fence => unreachable!(),
     }
