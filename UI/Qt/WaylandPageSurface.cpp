@@ -179,6 +179,10 @@ bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
     // NB: A new subsurface goes on top of its siblings, so the overlay is above the page. It stays synchronized, so
     //     that what it shows and where it shows it change together.
     m_overlay_subsurface = wl_subcompositor_get_subsurface(m_globals.subcompositor, m_overlay_surface, parent_surface);
+    if (m_is_below_parent) {
+        wl_subsurface_place_below(m_subsurface, parent_surface);
+        m_stacking_needs_parent_commit = true;
+    }
     m_parent_surface = parent_surface;
     m_parent_surface_id = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(parent_surface));
     return true;
@@ -445,11 +449,12 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     // NB: The browser window's layout places the view several times for one resize, mostly at the same place.
     if (!frame.has_new_content && m_is_attached && m_presented_buffer == buffer && !would_change_placement(frame)) {
         m_position_needs_parent_commit = false;
+        m_stacking_needs_parent_commit = false;
         return PresentResult::Presented;
     }
 
     // NB: The position belongs to the browser window's state, and takes effect when it commits next.
-    m_position_needs_parent_commit = m_position != frame.position;
+    m_position_needs_parent_commit = m_position != frame.position || exchange(m_stacking_needs_parent_commit, false);
     if (m_position_needs_parent_commit) {
         wl_subsurface_set_position(m_subsurface, frame.position.x(), frame.position.y());
         m_position = frame.position;
@@ -503,6 +508,21 @@ void WaylandPageSurface::hide()
     wl_surface_commit(m_surface);
     ++m_commit_count;
     m_is_attached = false;
+}
+
+void WaylandPageSurface::set_below_parent(bool below)
+{
+    if (m_is_below_parent == below)
+        return;
+    m_is_below_parent = below;
+    if (!m_subsurface || !m_parent_surface)
+        return;
+    // NB: The stacking order belongs to the browser window's state, and changes when it commits next.
+    if (below)
+        wl_subsurface_place_below(m_subsurface, m_parent_surface);
+    else
+        wl_subsurface_place_above(m_subsurface, m_parent_surface);
+    m_stacking_needs_parent_commit = true;
 }
 
 void WaylandPageSurface::set_synchronized(bool synchronized)

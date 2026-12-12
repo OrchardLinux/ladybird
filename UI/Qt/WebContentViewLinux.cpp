@@ -1256,8 +1256,9 @@ void WebContentView::schedule_vulkan_window_update()
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (m_page_surface) {
         // A hidden view keeps its backing stores, as switching costs the page all of them.
+        // NB: What Qt paints over the page goes above it, with the page surface below the browser window.
         if (isVisible())
-            set_presents_from_cpu_memory(presents_from_cpu_memory_while_covered());
+            set_presents_from_cpu_memory(false);
         update_page_surface(PageSurfaceContent::MayHaveChanged);
         return;
     }
@@ -1338,9 +1339,6 @@ bool WebContentView::create_page_surface()
 bool WebContentView::page_surface_can_show_frames() const
 {
     if (!m_page_surface || m_page_surface_failed || !isVisible())
-        return false;
-    // NB: Whatever Qt paints over the page has to be under the page surface, so Qt paints the page then.
-    if (is_page_covered_by_overlay() || has_floating_surface_over_page())
         return false;
     // NB: The page surface leaves the strips that hover-expanded chrome covers to Qt, except for a frame scaled to fit.
     auto has_hover_expanded_chrome = m_vertical_tab_overlay_left != 0 || m_vertical_tab_overlay_right != 0 || m_bookmarks_bar_overlay_height != 0;
@@ -1440,6 +1438,13 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
         m_page_surface->set_synchronized(true);
 
     m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
+    // NB: Whatever Qt paints over the page has to be above the page surface: the surface goes below the browser
+    //     window then, which leaves the page's part of it transparent (paintEvent()).
+    auto covered = is_page_covered_by_overlay() || has_floating_surface_over_page();
+    if (covered != m_page_surface->is_below_parent()) {
+        m_page_surface->set_below_parent(covered);
+        update();
+    }
     auto result = m_page_surface->present(*parent, frame);
     if (result == WaylandPageSurface::PresentResult::Failed) {
         give_up_on_page_surface();

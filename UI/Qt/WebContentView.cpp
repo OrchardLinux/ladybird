@@ -1393,6 +1393,14 @@ void WebContentView::paintEvent(QPaintEvent*)
 #    endif
 
     QPainter painter(this);
+#    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    // NB: The page surface below the browser window shows through the view, under what Qt paints over the page.
+    if (m_page_surface && m_page_surface->is_showing() && m_page_surface->is_below_parent()) {
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(rect(), Qt::transparent);
+        return;
+    }
+#    endif
     painter.scale(1 / device_pixel_ratio(), 1 / device_pixel_ratio());
 
     auto paintable = current_paintable();

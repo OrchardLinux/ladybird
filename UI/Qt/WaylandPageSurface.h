@@ -79,7 +79,11 @@ public:
     bool would_change_placement(Frame const&) const;
     // Whether the last present takes effect only once the parent commits, because it moved the surface or because the
     // surface is synchronized.
-    bool needs_parent_commit() const { return m_position_needs_parent_commit || m_is_synchronized; }
+    bool needs_parent_commit() const { return m_position_needs_parent_commit || m_stacking_needs_parent_commit || m_is_synchronized; }
+    // Below the browser window, which then shows the page through a transparent hole, so that what Qt paints over the
+    // page (overlays, dialogs, cards) is on top of it.
+    void set_below_parent(bool);
+    bool is_below_parent() const { return m_is_below_parent; }
     void hide();
     // Whether the surface shows a frame, or will once the parent commits.
     bool is_showing() const { return m_is_attached; }
@@ -178,6 +182,8 @@ private:
 
     Optional<QPoint> m_position;
     bool m_position_needs_parent_commit { false };
+    bool m_is_below_parent { false };
+    bool m_stacking_needs_parent_commit { false };
     Buffer const* m_presented_buffer { nullptr };
     QRect m_presented_source;
     QSize m_presented_destination;
