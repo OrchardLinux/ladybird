@@ -97,6 +97,8 @@
 #include <QStyleHints>
 #include <QTextEdit>
 #include <QTimer>
+#include <QTouchEvent>
+#include <cmath>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWindow>
@@ -424,6 +426,31 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     m_select_dropdown = new SelectDropdown(this);
+
+    setAttribute(Qt::WA_AcceptTouchEvents);
+    m_touch_clock.start();
+    m_touch_long_press_timer.setSingleShot(true);
+    m_touch_long_press_timer.setInterval(500);
+    QObject::connect(&m_touch_long_press_timer, &QTimer::timeout, this, [this] { touch_long_press(); });
+    m_touch_glide_timer.setInterval(8);
+    QObject::connect(&m_touch_glide_timer, &QTimer::timeout, this, [this] { touch_glide_step(); });
+#ifndef AK_OS_MACOS
+    on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
+        auto const* pointer = event.pointer_data.ptr();
+        if (!pointer || pointer->pointer_type != Web::PointerType::Touch || pointer->pointer_id != m_touch_pointer_id)
+            return;
+        if (result != Web::EventResult::Cancelled)
+            return;
+        // The page cancelled the touch (touchstart or touchmove), so it handles the touch itself.
+        if (first_is_one_of(event.type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove)
+            && first_is_one_of(m_touch_state, TouchState::Pending, TouchState::Panning)) {
+            if (m_touch_state == TouchState::Panning)
+                end_touch_scroll();
+            m_touch_state = TouchState::PageOwns;
+            m_touch_long_press_timer.stop();
+        }
+    };
+#endif
     m_select_dropdown->on_closed = [this](Optional<u32> const& selected_item_id) {
         select_dropdown_closed(selected_item_id);
     };
@@ -3107,6 +3134,14 @@ void WebContentView::place_native_view_again()
 
 bool WebContentView::event(QEvent* event)
 {
+    if (first_is_one_of(event->type(), QEvent::TouchBegin, QEvent::TouchUpdate, QEvent::TouchEnd, QEvent::TouchCancel)) {
+        auto& touch_event = static_cast<QTouchEvent&>(*event);
+        if (touch_event.device() && touch_event.device()->type() == QInputDevice::DeviceType::TouchScreen) {
+            handle_touch_event(touch_event);
+            touch_event.accept();
+            return true;
+        }
+    }
     // NOTE: We have to implement event() manually as Qt's focus navigation mechanism
     //       eats all the Tab key presses by default.
 
@@ -3399,5 +3434,357 @@ Optional<i64> WebContentView::accessibility_node_id_of(QAccessibleInterface cons
     return it.value();
 }
 #endif
+
+// Approved touch scrolling (Omarchy A, 2026-12-11): no speed cap, a cruise of 0.4 s after each release, then braking
+// that grows with speed, chained flicks that build speed, and a stop below 15 px/s.
+static constexpr double touch_slop = 10;
+static constexpr qint64 touch_velocity_window_ms = 80;
+static constexpr qint64 touch_rest_cutoff_ms = 80;
+static constexpr double touch_rest_slop = 6;
+static constexpr double touch_cruise_seconds = 0.4;
+static constexpr double touch_cruise_time_constant = 1.5;
+static constexpr double touch_chain_seconds = 0.7;
+static constexpr double touch_stop_speed = 15;
+
+static double touch_length(QPointF p)
+{
+    return std::hypot(p.x(), p.y());
+}
+
+void WebContentView::send_touch_pointer(Web::MouseEvent::Type type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons)
+{
+    auto dpr = device_pixel_ratio();
+    Web::DevicePixelPoint device_position = { position.x() * dpr, position.y() * dpr };
+    Web::DevicePixelPoint screen_position = { global_position.x() * dpr, global_position.y() * dpr };
+    Web::MouseEvent mouse_event { type, device_position, screen_position, button, buttons, Web::UIEvents::KeyModifier::Mod_None, 0, 0, 0, 0, Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase::None, type == Web::MouseEvent::Type::MouseMove ? 0 : 1, nullptr };
+    mouse_event.pointer_data = Web::PointerInputData { Web::PointerProperties { .pointer_id = m_touch_pointer_id, .pointer_type = Web::PointerType::Touch, .width = 20, .height = 20, .pressure = buttons == Web::UIEvents::MouseButton::None ? 0.0 : 0.5 } };
+    enqueue_input_event(AK::move(mouse_event));
+}
+
+void WebContentView::send_touch_mouse(Web::MouseEvent::Type type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons, int click_count)
+{
+    auto dpr = device_pixel_ratio();
+    Web::DevicePixelPoint device_position = { position.x() * dpr, position.y() * dpr };
+    Web::DevicePixelPoint screen_position = { global_position.x() * dpr, global_position.y() * dpr };
+    enqueue_input_event(Web::MouseEvent { type, device_position, screen_position, button, buttons, Web::UIEvents::KeyModifier::Mod_None, 0, 0, 0, 0, Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase::None, click_count, nullptr });
+}
+
+void WebContentView::send_touch_scroll(QPointF delta, Web::ScrollGesturePhase phase)
+{
+    auto dpr = device_pixel_ratio();
+    Web::DevicePixelPoint device_position = { m_touch_last_position.x() * dpr, m_touch_last_position.y() * dpr };
+    Web::DevicePixelPoint screen_position = { m_touch_last_global_position.x() * dpr, m_touch_last_global_position.y() * dpr };
+    auto ticks = [](double d) { return Web::wheel_tick_120ths_from_pixel_delta(d, Web::WheelDeltaPrecision::Precise); };
+    enqueue_input_event(Web::MouseEvent { Web::MouseEvent::Type::MouseWheel, device_position, screen_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, Web::UIEvents::KeyModifier::Mod_None, delta.x(), delta.y(), ticks(delta.x()), ticks(delta.y()), Web::WheelDeltaPrecision::Precise, phase, 0, nullptr });
+}
+
+// The view makes the momentum of touch scrolling itself, so a touch gesture must never end in the fling that the
+// compositor starts for platforms that report no momentum. An empty momentum step tells it so and clears the speed it
+// measured, before the end of the gesture.
+void WebContentView::end_touch_scroll()
+{
+    send_touch_scroll({}, Web::ScrollGesturePhase::Momentum);
+    send_touch_scroll({}, Web::ScrollGesturePhase::Ended);
+}
+
+void WebContentView::touch_stop_glide()
+{
+    if (!m_touch_glide_timer.isActive())
+        return;
+    m_touch_glide_timer.stop();
+    m_touch_interrupted_velocity = m_touch_glide_velocity;
+    m_touch_glide_velocity = {};
+    end_touch_scroll();
+}
+
+void WebContentView::touch_glide_step()
+{
+    auto now = m_touch_clock.elapsed();
+    double dt = (now - m_touch_glide_last_ms) / 1000.0;
+    m_touch_glide_last_ms = now;
+    if (dt <= 0)
+        return;
+    double age = (now - m_touch_release_ms) / 1000.0;
+    double speed = touch_length(m_touch_glide_velocity);
+    double time_constant = age < touch_cruise_seconds ? touch_cruise_time_constant : 0.35 * min(1.0, std::sqrt(8000.0 / max(speed, 1.0)));
+    m_touch_glide_velocity *= std::exp(-dt / time_constant);
+    if (touch_length(m_touch_glide_velocity) < touch_stop_speed) {
+        m_touch_glide_timer.stop();
+        m_touch_glide_velocity = {};
+        end_touch_scroll();
+        return;
+    }
+    send_touch_scroll(m_touch_glide_velocity * dt, Web::ScrollGesturePhase::Momentum);
+}
+
+void WebContentView::touch_long_press()
+{
+    if (m_touch_state != TouchState::Pending)
+        return;
+    m_touch_state = TouchState::Selecting;
+    auto position = m_touch_last_position;
+    auto global_position = m_touch_last_global_position;
+    send_touch_pointer(Web::MouseEvent::Type::MouseCancel, position, global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+    // Select the word under the finger as a double click does, and keep the press: dragging the finger extends the
+    // selection word by word, as a double click and drag does.
+    send_touch_mouse(Web::MouseEvent::Type::MouseDown, position, global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary, 2);
+}
+
+// Ends a selection made by a long press: the press is cancelled rather than released, which keeps the selection but
+// clicks nothing, so a link under the finger is not followed. With OPEN_MENU, the context menu then opens where the
+// finger lifted.
+void WebContentView::end_touch_selection(bool open_menu)
+{
+    auto position = m_touch_last_position;
+    auto global_position = m_touch_last_global_position;
+    send_touch_mouse(Web::MouseEvent::Type::MouseCancel, position, global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, 0);
+    m_touch_made_selection = true;
+    if (!open_menu)
+        return;
+    send_touch_mouse(Web::MouseEvent::Type::MouseDown, position, global_position, Web::UIEvents::MouseButton::Secondary, Web::UIEvents::MouseButton::Secondary, 1);
+    send_touch_mouse(Web::MouseEvent::Type::MouseUp, position, global_position, Web::UIEvents::MouseButton::Secondary, Web::UIEvents::MouseButton::None, 1);
+}
+
+void WebContentView::handle_touch_event(QTouchEvent& event)
+{
+    auto now = m_touch_clock.elapsed();
+    auto const& points = event.points();
+
+    if (event.type() == QEvent::TouchCancel) {
+        m_touch_long_press_timer.stop();
+        if (m_touch_state == TouchState::Pending || m_touch_state == TouchState::PageOwns)
+            send_touch_pointer(Web::MouseEvent::Type::MouseCancel, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+        if (first_is_one_of(m_touch_state, TouchState::Panning, TouchState::Pinching))
+            end_touch_scroll();
+        if (m_touch_state == TouchState::Selecting)
+            end_touch_selection(false);
+        m_touch_state = TouchState::Idle;
+        return;
+    }
+
+    if (event.type() == QEvent::TouchBegin) {
+        m_touch_interrupted_velocity = {};
+        touch_stop_glide();
+        if (points.isEmpty())
+            return;
+        auto const& point = points.first();
+        m_touch_point_id = point.id();
+        m_touch_pointer_id = ++m_touch_pointer_counter;
+        m_touch_start_position = m_touch_last_position = point.position();
+        m_touch_last_global_position = point.globalPosition();
+        m_touch_lock_x = m_touch_lock_y = false;
+        m_touch_samples.clear();
+        m_touch_samples.append({ now, point.position() });
+        m_touch_state = TouchState::Pending;
+        m_touch_long_press_timer.start();
+        hide_tooltip();
+        send_touch_pointer(Web::MouseEvent::Type::MouseMove, point.position(), point.globalPosition(), Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+        send_touch_pointer(Web::MouseEvent::Type::MouseDown, point.position(), point.globalPosition(), Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary);
+        return;
+    }
+
+    // Two fingers pinch: the page zooms around the point between them.
+    Vector<QEventPoint const*> pressed;
+    for (auto const& point : points) {
+        if (point.state() != QEventPoint::State::Released)
+            pressed.append(&point);
+    }
+    if (m_touch_state == TouchState::Selecting && pressed.size() >= 2) {
+        end_touch_selection(false);
+        m_touch_state = TouchState::Ignored;
+        return;
+    }
+    if (m_touch_state == TouchState::Pinching) {
+        if (pressed.size() < 2 || event.type() == QEvent::TouchEnd) {
+            // The finger that stays does not pan: the gesture is over until every finger has lifted.
+            m_touch_state = event.type() == QEvent::TouchEnd ? TouchState::Idle : TouchState::Ignored;
+            return;
+        }
+        auto first = pressed[0]->position();
+        auto second = pressed[1]->position();
+        auto center = (first + second) / 2;
+        auto distance = touch_length(first - second);
+        m_touch_last_position = center;
+        m_touch_last_global_position = (pressed[0]->globalPosition() + pressed[1]->globalPosition()) / 2;
+        if (m_touch_pinch_distance > 0 && distance > 0 && distance != m_touch_pinch_distance) {
+            Web::PinchEvent pinch_event;
+            pinch_event.position = { center.x() * device_pixel_ratio(), center.y() * device_pixel_ratio() };
+            pinch_event.scale_delta = distance / m_touch_pinch_distance - 1;
+            pinch_event.continues_gesture = m_touch_pinch_continues;
+            m_touch_pinch_continues = true;
+            enqueue_input_event(AK::move(pinch_event));
+        }
+        // NB: A pinch only zooms, around the point between the fingers. That point drifts as the fingers spread or close,
+        //     and following it would scroll the page; one finger moves around a zoomed page.
+        m_touch_pinch_distance = distance;
+        m_touch_pinch_center = center;
+        return;
+    }
+    if (pressed.size() >= 2 && first_is_one_of(m_touch_state, TouchState::Idle, TouchState::Pending, TouchState::Panning)) {
+        m_touch_long_press_timer.stop();
+        if (m_touch_state == TouchState::Pending)
+            send_touch_pointer(Web::MouseEvent::Type::MouseCancel, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+        else if (m_touch_state == TouchState::Panning)
+            end_touch_scroll();
+        auto first = pressed[0]->position();
+        auto second = pressed[1]->position();
+        m_touch_pinch_distance = touch_length(first - second);
+        m_touch_pinch_center = (first + second) / 2;
+        m_touch_pinch_continues = false;
+        m_touch_state = TouchState::Pinching;
+        return;
+    }
+
+    QEventPoint const* tracked = nullptr;
+    for (auto const& point : points) {
+        if (point.id() == m_touch_point_id)
+            tracked = &point;
+    }
+    if (!tracked) {
+        if (event.type() == QEvent::TouchEnd)
+            m_touch_state = TouchState::Idle;
+        return;
+    }
+    auto position = tracked->position();
+    auto global_position = tracked->globalPosition();
+    bool released = tracked->state() == QEventPoint::State::Released || event.type() == QEvent::TouchEnd;
+
+    if (!released && position != m_touch_last_position) {
+        auto finger_delta = position - m_touch_last_position;
+        switch (m_touch_state) {
+        case TouchState::Pending: {
+            auto moved = position - m_touch_start_position;
+            m_touch_last_position = position;
+            m_touch_last_global_position = global_position;
+            if (touch_length(moved) < touch_slop) {
+                send_touch_pointer(Web::MouseEvent::Type::MouseMove, position, global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary);
+                break;
+            }
+            // Panning takes the touch over from the page.
+            m_touch_long_press_timer.stop();
+            send_touch_pointer(Web::MouseEvent::Type::MouseCancel, position, global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+            m_touch_state = TouchState::Panning;
+            if (std::abs(moved.y()) > 2 * std::abs(moved.x()))
+                m_touch_lock_y = true;
+            else if (std::abs(moved.x()) > 2 * std::abs(moved.y()))
+                m_touch_lock_x = true;
+            auto scroll = -moved;
+            if (m_touch_lock_y)
+                scroll.setX(0);
+            if (m_touch_lock_x)
+                scroll.setY(0);
+            send_touch_scroll(scroll, Web::ScrollGesturePhase::Ongoing);
+            break;
+        }
+        case TouchState::Panning: {
+            m_touch_last_position = position;
+            m_touch_last_global_position = global_position;
+            auto scroll = -finger_delta;
+            if (m_touch_lock_y)
+                scroll.setX(0);
+            if (m_touch_lock_x)
+                scroll.setY(0);
+            send_touch_scroll(scroll, Web::ScrollGesturePhase::Ongoing);
+            break;
+        }
+        case TouchState::PageOwns:
+            m_touch_last_position = position;
+            m_touch_last_global_position = global_position;
+            send_touch_pointer(Web::MouseEvent::Type::MouseMove, position, global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary);
+            break;
+        case TouchState::Selecting:
+            m_touch_last_position = position;
+            m_touch_last_global_position = global_position;
+            send_touch_mouse(Web::MouseEvent::Type::MouseMove, position, global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::Primary, 2);
+            break;
+        case TouchState::Idle:
+        case TouchState::Pinching:
+        case TouchState::Ignored:
+            m_touch_last_position = position;
+            m_touch_last_global_position = global_position;
+            break;
+        }
+        m_touch_samples.append({ now, position });
+        while (m_touch_samples.size() > 2 && now - m_touch_samples.first().ms > 200)
+            m_touch_samples.take_first();
+    }
+
+    if (!released)
+        return;
+
+    m_touch_long_press_timer.stop();
+    switch (m_touch_state) {
+    case TouchState::Pending:
+    case TouchState::PageOwns:
+        // A tap: the page's touchend, pointerup and the click that follows.
+        send_touch_pointer(Web::MouseEvent::Type::MouseUp, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::None);
+        // NB: A touch leaves the selection as it is, so the tap that follows a selection made by a long press also
+        //     presses the mouse there, cancelled rather than released: the selection collapses, as a click elsewhere
+        //     collapses it, and nothing more is clicked.
+        // NB: Qt asks for the input panel when a click is released in a focused field, which a touch handled here
+        //     never is. Once the page has had the tap, a field that has the focus asks for it, as after that click;
+        //     on-screen keyboards that the person put away come back for it.
+        QTimer::singleShot(100, this, [this] {
+            if (input_method_state().is_enabled && hasFocus())
+                QGuiApplication::inputMethod()->show();
+        });
+        if (AK::exchange(m_touch_made_selection, false)) {
+            send_touch_mouse(Web::MouseEvent::Type::MouseDown, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary, 1);
+            send_touch_mouse(Web::MouseEvent::Type::MouseCancel, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, 0);
+        }
+        break;
+    case TouchState::Panning: {
+        // The speed is how far the finger went in the last moments before it lifted. A finger that came to rest first
+        // only trembles by a pixel or so, which must not set the page gliding, in whatever direction.
+        auto position_at = [&](qint64 ms) {
+            auto const* found = &m_touch_samples.first();
+            for (auto const& sample : m_touch_samples) {
+                if (sample.ms > ms)
+                    break;
+                found = &sample;
+            }
+            return found;
+        };
+        QPointF velocity;
+        if (!m_touch_samples.is_empty()) {
+            auto rest_displacement = position - position_at(now - touch_rest_cutoff_ms)->position;
+            if (touch_length(rest_displacement) >= touch_rest_slop) {
+                auto const* window_start = position_at(now - touch_velocity_window_ms);
+                double dt = max(now - window_start->ms, static_cast<qint64>(8)) / 1000.0;
+                velocity = -(position - window_start->position) / dt;
+                // A finger that turned back at the end of the drag does not fling the page backwards.
+                if (QPointF::dotProduct(velocity, m_touch_start_position - position) < 0)
+                    velocity = {};
+            }
+        }
+        if (m_touch_lock_y)
+            velocity.setX(0);
+        if (m_touch_lock_x)
+            velocity.setY(0);
+        bool chains = m_touch_release_ms >= 0 && (now - m_touch_release_ms) / 1000.0 < touch_chain_seconds
+            && QPointF::dotProduct(velocity, m_touch_interrupted_velocity) > 0;
+        m_touch_streak = chains ? m_touch_streak + 1 : 0;
+        if (chains)
+            velocity = velocity + m_touch_interrupted_velocity + velocity * m_touch_streak;
+        m_touch_release_ms = now;
+        if (touch_length(velocity) < touch_stop_speed) {
+            end_touch_scroll();
+        } else {
+            m_touch_glide_velocity = velocity;
+            m_touch_glide_last_ms = now;
+            m_touch_glide_timer.start();
+        }
+        break;
+    }
+    case TouchState::Selecting:
+        end_touch_selection(true);
+        break;
+    case TouchState::Idle:
+    case TouchState::Pinching:
+    case TouchState::Ignored:
+        break;
+    }
+    m_touch_state = TouchState::Idle;
+}
 
 }

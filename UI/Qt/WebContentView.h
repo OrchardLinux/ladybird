@@ -37,6 +37,7 @@
 #include <QImage>
 #include <QPixmap>
 #include <QPointer>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -51,6 +52,8 @@
 #endif
 
 #include <QWidget>
+
+class QTouchEvent;
 
 #if !defined(Q_OS_WIN)
 #    include <QAccessible>
@@ -332,6 +335,54 @@ private:
     Optional<ByteString> m_tooltip_text;
     QTimer m_tooltip_hover_timer;
     bool m_input_method_was_enabled { false };
+
+    // Touch screens: one finger pans the page and flicks it on, a tap clicks, and a long press selects the word and
+    // opens the context menu. The page receives the touch as pointer and touch events until panning takes it over, and
+    // keeps it if it cancels them.
+    enum class TouchState : u8 {
+        Idle,
+        Pending,
+        PageOwns,
+        Panning,
+        Pinching,
+        Selecting,
+        Ignored,
+    };
+    struct TouchSample {
+        qint64 ms { 0 };
+        QPointF position;
+    };
+    void handle_touch_event(QTouchEvent&);
+    void send_touch_pointer(Web::MouseEvent::Type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons);
+    void send_touch_mouse(Web::MouseEvent::Type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons, int click_count);
+    void send_touch_scroll(QPointF delta, Web::ScrollGesturePhase);
+    void end_touch_scroll();
+    void touch_long_press();
+    void end_touch_selection(bool open_menu);
+    void touch_glide_step();
+    void touch_stop_glide();
+    TouchState m_touch_state { TouchState::Idle };
+    int m_touch_point_id { -1 };
+    i32 m_touch_pointer_id { 0 };
+    i32 m_touch_pointer_counter { 100 };
+    QPointF m_touch_start_position;
+    QPointF m_touch_last_position;
+    QPointF m_touch_last_global_position;
+    bool m_touch_lock_x { false };
+    bool m_touch_lock_y { false };
+    Vector<TouchSample> m_touch_samples;
+    QElapsedTimer m_touch_clock;
+    QTimer m_touch_long_press_timer;
+    QTimer m_touch_glide_timer;
+    QPointF m_touch_glide_velocity;
+    qint64 m_touch_glide_last_ms { 0 };
+    qint64 m_touch_release_ms { -1 };
+    QPointF m_touch_interrupted_velocity;
+    int m_touch_streak { 0 };
+    double m_touch_pinch_distance { 0 };
+    bool m_touch_made_selection { false };
+    QPointF m_touch_pinch_center;
+    bool m_touch_pinch_continues { false };
 
     Gfx::IntSize m_viewport_size;
     bool m_viewport_push_pending { false };
