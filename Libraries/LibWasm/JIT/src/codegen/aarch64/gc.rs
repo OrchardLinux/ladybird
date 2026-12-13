@@ -42,35 +42,101 @@ impl CodeGenerator<'_> {
             Op::AtomicRmw => {
                 let size = AtomicSize::from_log2(u32::from(node.flags));
                 let (address, operand) = (input(0), input(1));
-                let old = if record.output == NO_REGISTER {
-                    SCRATCH
+                if self.has_lse {
+                    let old = if record.output == NO_REGISTER {
+                        SCRATCH
+                    } else {
+                        gpr(record.output)
+                    };
+                    // The acquire-release forms make every atomic access sequentially consistent with the others.
+                    let (op, source) = match AtomicOp::from_index(node.args[2]) {
+                        AtomicOp::Add => (AtomicRmw::Add, operand),
+                        AtomicOp::Sub => {
+                            self.asm.neg(Width::W64, SCRATCH, operand);
+                            (AtomicRmw::Add, SCRATCH)
+                        }
+                        AtomicOp::And => {
+                            self.asm.mvn(Width::W64, SCRATCH, operand);
+                            (AtomicRmw::Clear, SCRATCH)
+                        }
+                        AtomicOp::Or => (AtomicRmw::Set, operand),
+                        AtomicOp::Xor => (AtomicRmw::Xor, operand),
+                        AtomicOp::Exchange => (AtomicRmw::Swap, operand),
+                    };
+                    self.asm.atomic_rmw(op, size, source, old, address);
                 } else {
-                    gpr(record.output)
-                };
-                // The acquire-release forms make every atomic access sequentially consistent with the others.
-                let (op, source) = match AtomicOp::from_index(node.args[2]) {
-                    AtomicOp::Add => (AtomicRmw::Add, operand),
-                    AtomicOp::Sub => {
-                        self.asm.neg(Width::W64, SCRATCH, operand);
-                        (AtomicRmw::Add, SCRATCH)
+                    // The output can alias an input we still need on a retry.
+                    let old_val = gpr(record.temps[0]);
+                    let new_val = SCRATCH;
+                    let status = ADDRESS;
+                    let width = if size == AtomicSize::Double {
+                        Width::W64
+                    } else {
+                        Width::W32
+                    };
+                    let retry = self.asm.new_label();
+                    self.asm.bind(retry);
+                    self.asm.load_acquire_exclusive(size, old_val, address);
+                    match AtomicOp::from_index(node.args[2]) {
+                        AtomicOp::Add => self.asm.add(width, new_val, old_val, operand, Shift::Lsl, 0),
+                        AtomicOp::Sub => self.asm.sub(width, new_val, old_val, operand, Shift::Lsl, 0),
+                        AtomicOp::And => self.asm.and(width, new_val, old_val, operand, Shift::Lsl, 0),
+                        AtomicOp::Or => self.asm.orr(width, new_val, old_val, operand, Shift::Lsl, 0),
+                        AtomicOp::Xor => self.asm.eor(width, new_val, old_val, operand, Shift::Lsl, 0),
+                        AtomicOp::Exchange => self.asm.mov(width, new_val, operand),
                     }
-                    AtomicOp::And => {
-                        self.asm.mvn(Width::W64, SCRATCH, operand);
-                        (AtomicRmw::Clear, SCRATCH)
+                    self.asm.store_release_exclusive(size, status, new_val, address);
+                    self.asm.cbnz(Width::W32, status, retry);
+                    if record.output != NO_REGISTER {
+                        self.asm.mov(Width::W64, gpr(record.output), old_val);
                     }
-                    AtomicOp::Or => (AtomicRmw::Set, operand),
-                    AtomicOp::Xor => (AtomicRmw::Xor, operand),
-                    AtomicOp::Exchange => (AtomicRmw::Swap, operand),
-                };
-                self.asm.atomic_rmw(op, size, source, old, address);
+                }
             }
             Op::AtomicCompareExchange => {
                 let size = AtomicSize::from_log2(u32::from(node.flags));
-                // NB: Only the low bytes of the expected value are compared, which is the value wrapped at the access
-                //     width. The old value comes back zero-extended in its place.
-                self.asm.mov(Width::W64, SCRATCH, input(1));
-                self.asm.compare_and_swap(size, SCRATCH, input(2), input(0));
-                self.asm.mov(Width::W64, gpr(record.output), SCRATCH);
+                // Compare only the low bytes of the expected value at the access width.
+                if self.has_lse {
+                    self.asm.mov(Width::W64, SCRATCH, input(1));
+                    self.asm.compare_and_swap(size, SCRATCH, input(2), input(0));
+                    self.asm.mov(Width::W64, gpr(record.output), SCRATCH);
+                } else {
+                    let (address, expected, replacement) = (input(0), input(1), input(2));
+                    let old_val = gpr(record.temps[0]);
+                    let status = ADDRESS;
+                    let cmp_width = if size == AtomicSize::Double {
+                        Width::W64
+                    } else {
+                        Width::W32
+                    };
+                    let expected_cmp = match size {
+                        AtomicSize::Byte => {
+                            self.asm.and_imm(Width::W32, SCRATCH, expected, 0xff);
+                            SCRATCH
+                        }
+                        AtomicSize::Half => {
+                            self.asm.and_imm(Width::W32, SCRATCH, expected, 0xffff);
+                            SCRATCH
+                        }
+                        AtomicSize::Word | AtomicSize::Double => expected,
+                    };
+                    let retry = self.asm.new_label();
+                    let mismatch = self.asm.new_label();
+                    let done = self.asm.new_label();
+                    self.asm.bind(retry);
+                    self.asm.load_acquire_exclusive(size, old_val, address);
+                    self.asm.cmp(cmp_width, old_val, expected_cmp);
+                    self.asm.b_cond(Cond::Ne, mismatch);
+                    self.asm.store_release_exclusive(size, status, replacement, address);
+                    self.asm.cbnz(Width::W32, status, retry);
+                    self.asm.b(done);
+                    self.asm.bind(mismatch);
+                    self.asm.clear_exclusive();
+                    self.asm.bind(done);
+
+                    if record.output != NO_REGISTER {
+                        self.asm.mov(Width::W64, gpr(record.output), old_val);
+                    }
+                }
             }
             Op::AtomicFence => self.asm.dmb_ish(),
             Op::Rtt => {

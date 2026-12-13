@@ -260,6 +260,25 @@ impl Assembler<'_> {
         self.emit(((size as u32) << 30) | 0x089f_fc00 | rn(base) | rd(rt));
     }
 
+    /// `ldaxr`, `ldaxrb` or `ldaxrh`: an exclusive load with acquire semantics (zero-extended).
+    pub fn load_acquire_exclusive(&mut self, size: AtomicSize, rt: Gpr, base: Gpr) {
+        self.emit(((size as u32) << 30) | 0x085f_fc00 | rn(base) | rd(rt));
+    }
+
+    /// `stlxr`, `stlxrb` or `stlxrh`: an exclusive store with release semantics; `status` receives 0 on success, 1 on failure.
+    pub fn store_release_exclusive(&mut self, size: AtomicSize, status: Gpr, rt: Gpr, base: Gpr) {
+        debug_assert!(
+            status != rt && status != base,
+            "stlxr status register must not alias rt or base"
+        );
+        self.emit(((size as u32) << 30) | 0x0800_fc00 | rm(status) | rn(base) | rd(rt));
+    }
+
+    /// `clrex`: clears the local exclusive monitor.
+    pub fn clear_exclusive(&mut self) {
+        self.emit(0xd503_3f5f);
+    }
+
     /// An LSE read-modify-write: `rt` = the old value at [base] (zero-extended), which becomes old op `rs`.
     pub fn atomic_rmw(&mut self, op: AtomicRmw, size: AtomicSize, rs: Gpr, rt: Gpr, base: Gpr) {
         let o3_opc = op as u32;
