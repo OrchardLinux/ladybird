@@ -494,12 +494,14 @@ void WaylandPageSurface::frame_done(void* data, wl_callback* callback, u32 time_
     auto& surface = *static_cast<WaylandPageSurface*>(data);
     wl_callback_destroy(callback);
     surface.m_frame_callback = nullptr;
-    if (exchange(surface.m_presents_when_shown, false) && surface.on_ready_to_present)
+    auto frame_is_waiting = exchange(surface.m_presents_when_shown, false);
+    if (frame_is_waiting && surface.on_ready_to_present)
         surface.on_ready_to_present();
     // NB: The compositor answers a frame request only after a commit, so a refresh without a new frame went unreported
     //     and the renderer's clock learned of only some refreshes. While the page animates (it showed a frame within the
-    //     last 250 ms), ask for the next refresh too.
-    if (!surface.m_frame_callback && surface.m_is_attached && surface.m_surface
+    //     last 250 ms), ask for the next refresh too. Not when a frame waited for this one: it is presented after this
+    //     returns, and would take a request made here for one about its predecessor, and wait a refresh longer.
+    if (!frame_is_waiting && !surface.m_frame_callback && surface.m_is_attached && surface.m_surface
         && MonotonicTime::now() - surface.m_last_frame_committed_at < AK::Duration::from_milliseconds(250)) {
         static wl_callback_listener const frame_listener { .done = frame_done };
         surface.m_frame_callback = wl_surface_frame(surface.m_surface);
