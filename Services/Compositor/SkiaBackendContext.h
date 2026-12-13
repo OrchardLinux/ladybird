@@ -20,6 +20,9 @@
 
 #ifdef USE_VULKAN
 #    include <LibGfx/VulkanContext.h>
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+#        include <AK/RefCounted.h>
+#    endif
 #endif
 
 #ifdef AK_OS_MACOS
@@ -27,6 +30,7 @@
 #endif
 
 class GrDirectContext;
+struct GrFlushInfo;
 class SkSurface;
 
 namespace Gfx {
@@ -69,6 +73,12 @@ public:
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
     void check_async_work_completion();
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    struct Submission final : RefCounted<Submission> {
+        bool finished { false };
+    };
+    NonnullRefPtr<Submission> pending_submission();
+#endif
     // Purges the resources nothing uses once no work was flushed for a while, as after a flush.
     void purge_unused_resources_once_idle();
     size_t resource_cache_bytes() const;
@@ -83,6 +93,10 @@ public:
 
 private:
     void perform_post_flush_cleanup();
+    GrFlushInfo flush_info_for_submission(Function<void()>&& = {});
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    RefPtr<Submission> m_pending_submission;
+#endif
 
     RefPtr<Core::Timer> m_idle_cleanup_timer;
 };
