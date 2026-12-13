@@ -134,7 +134,7 @@ fn missing_jit_cpu_features() -> Vec<&'static str> {
     missing_cpu_features!("ssse3", "sse4.1", "sse4.2", "popcnt")
 }
 
-// J171 build: the interpreter's atomics are load/store-exclusive loops, so it runs on ARMv8.0 (Apple A10). The JIT
+// The interpreter's atomics are load/store-exclusive loops, so it runs on ARMv8.0 (Apple A9, A10). The JIT
 // still emits LSE atomics, so it stays off on CPUs without LSE and the interpreter runs everything there.
 #[cfg(target_arch = "aarch64")]
 fn missing_interpreter_cpu_features() -> Vec<&'static str> {

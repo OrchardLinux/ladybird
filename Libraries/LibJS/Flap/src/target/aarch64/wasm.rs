@@ -425,7 +425,7 @@ pub(crate) fn finalize_atomic(
         X9
     };
     let memory = Part::Register("[x", "]", base);
-    // J171 build: ARMv8.0 CPUs (Apple A10 and older) have no LSE atomics, so the read-modify-writes are
+    // ARMv8.0 CPUs (Apple A9 and A10 among them) have no LSE atomics, so the read-modify-writes are
     // load-acquire-exclusive / store-release-exclusive loops, which every AArch64 CPU runs and which are as
     // sequentially consistent as the acquire-release LSE forms. x10 holds the old value, x16 the value to store and
     // w17 the store's status: x9 and x10 are the expansion scratch, and the allocator never hands out x16 and x17.
