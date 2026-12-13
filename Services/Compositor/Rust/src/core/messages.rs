@@ -641,7 +641,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
             .map_err(misbehavior)?;
         if presented_new_content {
             self.core
-                .canvases_changed(self.client_id, &[message.canvas_id], self.now);
+                .canvas_content_changed(self.client_id, message.canvas_id.0, self.now);
         }
         Ok(())
     }
