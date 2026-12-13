@@ -51,6 +51,9 @@ pub(crate) struct Proxy<T: Transport> {
     /// Where the records that are not published yet start.
     shared_data_flush_base: Cell<usize>,
     last_published_flush_sequence_number: Cell<u64>,
+    /// The flush sequence number of the last presented frame, waited on before publishing the next present so a slow
+    /// compositor does not build an unbounded backlog in the shared buffer.
+    last_presented_flush_sequence_number: Cell<u64>,
 
     /// The records of a context that could not get a shared command buffer.
     out_of_line_commands: Cell<Vec<u8>>,
@@ -89,6 +92,7 @@ impl<T: Transport> Proxy<T> {
             shared_data_cursor: Cell::new(0),
             shared_data_flush_base: Cell::new(0),
             last_published_flush_sequence_number: Cell::new(0),
+            last_presented_flush_sequence_number: Cell::new(0),
             out_of_line_commands: Cell::new(Vec::new()),
             pending_frames: Cell::new(Vec::new()),
             sync_request_bytes: Cell::new(Vec::new()),
@@ -127,6 +131,7 @@ impl<T: Transport> Proxy<T> {
         self.shared_data_cursor.set(0);
         self.shared_data_flush_base.set(0);
         self.last_published_flush_sequence_number.set(0);
+        self.last_presented_flush_sequence_number.set(0);
 
         let transport = self.transport();
         let buffer = transport.create_shared_memory(SHARED_DATA_REGION_OFFSET + self.wanted_shared_data_capacity);
@@ -500,8 +505,27 @@ impl<T: Transport> Proxy<T> {
     }
 
     pub(crate) fn present_canvas_for_compositing(&self, preserve_drawing_buffer: bool) {
+        if self.lost.get() {
+            return;
+        }
+        if self.has_shared_command_buffer() {
+            let previous_present = self.last_presented_flush_sequence_number.get();
+            if previous_present > 0 && self.executed_flush_sequence_number() < previous_present {
+                if !self.transport().wait_until_published_commands_executed() {
+                    self.set_lost();
+                    return;
+                }
+            }
+        }
         self.flush_commands();
+        if self.lost.get() {
+            return;
+        }
         self.transport().present_canvas(preserve_drawing_buffer);
+        if self.has_shared_command_buffer() {
+            self.last_presented_flush_sequence_number
+                .set(self.last_published_flush_sequence_number.get());
+        }
     }
 
     pub(crate) fn clear_drawing_buffer(&self) {
