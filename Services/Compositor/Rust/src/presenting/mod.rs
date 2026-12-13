@@ -280,7 +280,7 @@ struct PendingStackPreparation {
     keys: Option<PendingTileKeying>,
     live_frame_wait: Option<&'static str>,
     frames_meanwhile: u64,
-    ticks_waited_for_content: u64,
+    waiting_for_content_since: Option<std::time::Instant>,
 }
 
 impl PendingStackPreparation {
@@ -297,7 +297,7 @@ impl PendingStackPreparation {
     fn finish(&mut self) {
         self.live_frame_wait = None;
         self.frames_meanwhile = 0;
-        self.ticks_waited_for_content = 0;
+        self.waiting_for_content_since = None;
     }
 }
 
@@ -999,6 +999,13 @@ impl ContextPresenting {
         if !self.presents_to_client || !self.pending_stack.is_ready() {
             return false;
         }
+        // New content goes out with a display tick, the same moment after it each time. A frame presented as soon as
+        // its stack was ready, before the tick it was due at, reached the display a refresh before the frames that
+        // waited for their tick, and an animation that went back and forth between the two repeated frames and then
+        // skipped them. Only a frame that a tick waited for is presented here.
+        if self.pending_stack.waiting_for_content_since.is_none() && self.pending_stack.live_frame_wait.is_none() {
+            return false;
+        }
         if self.pending_present_frame.is_none()
             && let Some(viewport_rect) = self.frame_rect_to_repaint()
         {
@@ -1211,15 +1218,19 @@ impl ContextPresenting {
             // A frame drawn from the last stack while the new content's stack is being prepared shows the content of
             // the previous frame, and the new content follows a moment later in a second frame. When the display
             // takes the first one, an animation driven by the page repeats a frame and then skips one. Give the
-            // preparation one tick to finish: the frame is presented as soon as it does. Only a preparation slower
-            // than that gets frames of the last stack meanwhile, so animations of the compositor keep running.
-            let waits_for_new_content = self.pending_stack.live_frame_wait.is_none()
-                && self.pending_stack.frames_meanwhile == 0
-                && self.pending_stack.ticks_waited_for_content == 0;
-            if waits_for_new_content {
-                self.pending_stack.ticks_waited_for_content += 1;
-                self.pending_present_frame = Some(pending_frame);
-                return None;
+            // preparation up to most of a display refresh to finish (each of its stages that completes tries again),
+            // and present the frame as soon as it does. Only a preparation slower than that gets frames of the last
+            // stack meanwhile, so that animations run by the Compositor keep moving.
+            const LONGEST_WAIT_FOR_NEW_CONTENT: std::time::Duration = std::time::Duration::from_millis(12);
+            if self.pending_stack.live_frame_wait.is_none() && self.pending_stack.frames_meanwhile == 0 {
+                let since = *self
+                    .pending_stack
+                    .waiting_for_content_since
+                    .get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() < LONGEST_WAIT_FOR_NEW_CONTENT {
+                    self.pending_present_frame = Some(pending_frame);
+                    return None;
+                }
             }
             let live_damage = match self.pending_stack.live_frame_wait {
                 Some(reason) => Err(reason),
