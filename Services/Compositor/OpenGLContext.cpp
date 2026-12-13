@@ -29,6 +29,9 @@ extern "C" {
 #include <LibGfx/SharedImageBuffer.h>
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <LibGfx/VulkanImage.h>
+#    include <gpu/ganesh/GrDirectContext.h>
+#    include <gpu/ganesh/vk/GrVkBackendSemaphore.h>
+#    include <unistd.h>
 #endif
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -98,7 +101,12 @@ struct OpenGLContext::Impl {
     Optional<size_t> presented_color_buffer_index {};
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
+    RefPtr<Gfx::PaintingSurface> presented_copy {};
     struct {
+        PFNEGLCREATESYNCKHRPROC create_sync { nullptr };
+        PFNEGLDESTROYSYNCKHRPROC destroy_sync { nullptr };
+        PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd { nullptr };
+        bool supports_native_fence_sync { false };
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_dma_buf_formats { nullptr };
         PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dma_buf_modifiers { nullptr };
     } ext_procs;
@@ -154,6 +162,9 @@ void OpenGLContext::free_surface_resources()
     m_impl->upload_color_buffer_size = {};
     m_impl->drawing_color_buffer_index = 0;
     m_impl->presented_color_buffer_index.clear();
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    m_impl->presented_copy = nullptr;
+#    endif
 #endif
 }
 
@@ -347,10 +358,19 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
     }
 
 #    ifdef USE_VULKAN_DMABUF_IMAGES
+    PFNEGLCREATESYNCKHRPROC create_sync = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC destroy_sync = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd = nullptr;
     PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC pfn_egl_query_dma_buf_modifiers_ext = nullptr;
 
     if (!use_cpu_painting_surface) {
+        auto const* extensions = eglQueryString(display, EGL_EXTENSIONS);
+        if (extensions && StringView { extensions, strlen(extensions) }.split_view(' ').contains_slow("EGL_ANDROID_native_fence_sync"sv)) {
+            create_sync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
+            destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
+            dup_native_fence_fd = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
+        }
         pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
         if (!pfn_egl_query_dma_buf_formats_ext) {
             dbgln("eglQueryDmaBufFormatsEXT unavailable");
@@ -386,6 +406,10 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
                                                          .uses_cpu_painting_surface = use_cpu_painting_surface,
 #    ifdef USE_VULKAN_DMABUF_IMAGES
                                                          .ext_procs = {
+                                                             .create_sync = create_sync,
+                                                             .destroy_sync = destroy_sync,
+                                                             .dup_native_fence_fd = dup_native_fence_fd,
+                                                             .supports_native_fence_sync = create_sync && destroy_sync && dup_native_fence_fd,
                                                              .query_dma_buf_formats = pfn_egl_query_dma_buf_formats_ext,
                                                              .query_dma_buf_modifiers = pfn_egl_query_dma_buf_modifiers_ext,
                                                          },
@@ -616,12 +640,8 @@ void OpenGLContext::allocate_cpu_painting_surface(ColorBuffer& color_buffer)
     });
 }
 
-void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
+void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface(Gfx::PaintingSurface& painting_surface)
 {
-    VERIFY(m_impl->uses_cpu_painting_surface);
-    auto& painting_surface = m_impl->color_buffers[m_impl->drawing_color_buffer_index].painting_surface;
-    VERIFY(painting_surface);
-
     auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Premultiplied, m_size));
 
     GLenum framebuffer_target = GL_FRAMEBUFFER;
@@ -693,7 +713,7 @@ void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
     if (m_webgl_version == WebGLVersion::WebGL2)
         glReadBuffer(original_read_buffer);
 
-    painting_surface->write_from_bitmap(*bitmap);
+    painting_surface.write_from_bitmap(*bitmap);
 }
 #endif
 
@@ -817,10 +837,67 @@ void OpenGLContext::make_current()
 #endif
 }
 
+#ifdef USE_VULKAN_DMABUF_IMAGES
+static bool wait_for_webgl_frame(OpenGLContext::Impl& impl, Gfx::SkiaBackendContext& backend)
+{
+    auto const& vk = backend.vulkan_context();
+    auto const& egl = impl.ext_procs;
+    if (!egl.supports_native_fence_sync || !vk.supports_external_semaphore_fd)
+        return false;
+
+    auto sync = egl.create_sync(impl.display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+    if (sync == EGL_NO_SYNC_KHR)
+        return false;
+    // The flush creates the native fence backing the EGL sync.
+    glFlush();
+    auto fd = egl.dup_native_fence_fd(impl.display, sync);
+    auto destroyed = egl.destroy_sync(impl.display, sync);
+    if (fd < 0)
+        return false;
+    if (!destroyed) {
+        close(fd);
+        return false;
+    }
+
+    VkSemaphoreCreateInfo create_info {};
+    create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(vk.logical_device, &create_info, nullptr, &semaphore) != VK_SUCCESS) {
+        close(fd);
+        return false;
+    }
+
+    VkImportSemaphoreFdInfoKHR import_info {};
+    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+    import_info.semaphore = semaphore;
+    import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    import_info.fd = fd;
+    if (vk.ext_procs.import_semaphore_fd(vk.logical_device, &import_info) != VK_SUCCESS) {
+        close(fd);
+        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
+        return false;
+    }
+
+    // Vulkan owns the fd after import. Skia takes the semaphore only if it accepts the wait.
+    auto backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
+    if (!backend.sk_context()->wait(1, &backend_semaphore, true)) {
+        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
+        return false;
+    }
+    return true;
+}
+#endif
+
 void OpenGLContext::flush_drawing_buffer()
 {
-#ifdef ENABLE_WEBGL
     make_current();
+    flush_current_drawing_buffer(true);
+}
+
+void OpenGLContext::flush_current_drawing_buffer([[maybe_unused]] bool sync_cpu)
+{
+#ifdef ENABLE_WEBGL
     resolve_drawing_buffer();
 
     // "Before the drawing buffer is presented for compositing the implementation shall ensure that all rendering operations have been flushed to the drawing buffer."
@@ -832,38 +909,54 @@ void OpenGLContext::flush_drawing_buffer()
         glFinish();
     else
         eglWaitUntilWorkScheduledANGLE(m_impl->display);
+#    elif defined(USE_VULKAN_DMABUF_IMAGES)
+    if (sync_cpu || m_impl->uses_cpu_painting_surface || !m_skia_backend_context || !wait_for_webgl_frame(*m_impl, *m_skia_backend_context))
+        glFinish();
 #    else
-    // FIXME: CPU sync for now, but it would be better to export a fence and have Skia wait for it before reading from a
-    //        shared surface
     glFinish();
 #    endif
 
     if (m_impl->uses_cpu_painting_surface)
-        copy_default_framebuffer_to_cpu_painting_surface();
+        copy_default_framebuffer_to_cpu_painting_surface(*m_impl->color_buffers[m_impl->drawing_color_buffer_index].painting_surface);
 #endif
 }
 
 void OpenGLContext::present_drawing_buffer([[maybe_unused]] bool preserve_drawing_buffer)
 {
 #ifdef ENABLE_WEBGL
-    flush_drawing_buffer();
-
+    make_current();
     auto presented_index = m_impl->drawing_color_buffer_index;
-    m_impl->presented_color_buffer_index = presented_index;
-    if (m_impl->uses_cpu_painting_surface)
+    if (m_impl->uses_cpu_painting_surface) {
+        flush_current_drawing_buffer(true);
+        m_impl->presented_color_buffer_index = presented_index;
         return;
+    }
 
+#    ifndef USE_VULKAN_DMABUF_IMAGES
+    flush_current_drawing_buffer(false);
+#    endif
+    auto next_index = next_color_buffer_index_after(presented_index);
+    auto& next_color_buffer = m_impl->color_buffers[next_index];
+    bool can_rotate = (!preserve_drawing_buffer || supports_copy_texture())
+        && (next_color_buffer.is_allocated() || allocate_color_buffer(next_color_buffer));
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    if (!can_rotate) {
+        // Without a second buffer ANGLE keeps writing the same texture. Give Skia a copy instead.
+        flush_current_drawing_buffer(true);
+        m_impl->presented_copy = Gfx::PaintingSurface::create_with_size(m_size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied);
+        copy_default_framebuffer_to_cpu_painting_surface(*m_impl->presented_copy);
+        return;
+    }
+    m_impl->presented_copy = nullptr;
+    // Drain any outstanding read of the buffer we are about to reuse before queuing the new frame's wait.
+    next_color_buffer.painting_surface->wait_for_pending_reads();
+    flush_current_drawing_buffer(false);
+#    endif
+    m_impl->presented_color_buffer_index = presented_index;
     // The page drew into the shared image behind Skia's back, so drop any snapshot Skia cached of it.
     auto& presented_color_buffer = m_impl->color_buffers[presented_index];
     presented_color_buffer.painting_surface->notify_content_will_change();
-
-    auto next_index = next_color_buffer_index_after(presented_index);
-    auto& next_color_buffer = m_impl->color_buffers[next_index];
-    // NB: Without a second color buffer the page keeps drawing into the presented one, which a frame composited
-    //     while it draws can catch half drawn.
-    if (preserve_drawing_buffer && !supports_copy_texture())
-        return;
-    if (!next_color_buffer.is_allocated() && !allocate_color_buffer(next_color_buffer))
+    if (!can_rotate)
         return;
 
     if (preserve_drawing_buffer) {
@@ -1053,6 +1146,10 @@ RefPtr<Gfx::PaintingSurface> OpenGLContext::drawing_buffer_surface()
 
 RefPtr<Gfx::PaintingSurface> OpenGLContext::presented_surface()
 {
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (m_impl->presented_copy)
+        return m_impl->presented_copy;
+#endif
     if (!m_impl->presented_color_buffer_index.has_value())
         return nullptr;
     return m_impl->color_buffers[*m_impl->presented_color_buffer_index].painting_surface;

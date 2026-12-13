@@ -123,10 +123,39 @@ static void flush_surface(SkiaBackendContext& backend_context, PaintingSurface& 
     _Exit(1);
 }
 
+#ifdef USE_VULKAN_DMABUF_IMAGES
+// Snapshots taken before the next flush share its completion, even if several canvases were drawn.
+NonnullRefPtr<SkiaBackendContext::Submission> SkiaBackendContext::pending_submission()
+{
+    if (!m_pending_submission)
+        m_pending_submission = adopt_ref(*new Submission);
+    return *m_pending_submission;
+}
+#endif
+
+GrFlushInfo SkiaBackendContext::flush_info_for_submission(Function<void()>&& callback)
+{
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (m_pending_submission) {
+        callback = [submission = m_pending_submission.release_nonnull(), callback = move(callback)] {
+            submission->finished = true;
+            if (callback)
+                callback();
+        };
+    }
+#endif
+    GrFlushInfo info {};
+    if (callback) {
+        info.fFinishedProc = invoke_async_flush_callback;
+        info.fFinishedContext = new Function<void()>(move(callback));
+    }
+    return info;
+}
+
 void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 {
     auto& context = *sk_context();
-    flush_surface(*this, surface, {});
+    flush_surface(*this, surface, flush_info_for_submission());
     if (!context.submit(GrSyncCpu::kYes))
         exit_for_lost_gpu_context();
 
@@ -136,9 +165,7 @@ void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback)
 {
     auto& context = *sk_context();
-    GrFlushInfo flush_info {};
-    flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>(move(callback));
+    auto flush_info = flush_info_for_submission(move(callback));
     flush_surface(*this, surface, flush_info);
     if (!context.submit(GrSyncCpu::kNo))
         exit_for_lost_gpu_context();
@@ -149,9 +176,7 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
 void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
 {
     auto& context = *sk_context();
-    GrFlushInfo flush_info {};
-    flush_info.fFinishedProc = invoke_async_flush_callback;
-    flush_info.fFinishedContext = new Function<void()>(move(callback));
+    auto flush_info = flush_info_for_submission(move(callback));
     context.flush(flush_info);
     if (!context.submit(GrSyncCpu::kNo))
         exit_for_lost_gpu_context();

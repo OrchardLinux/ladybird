@@ -86,6 +86,7 @@ private:
     WebGLVersion m_webgl_version;
     [[maybe_unused]] DrawingBufferOptions m_drawing_buffer_options;
 
+    void flush_current_drawing_buffer(bool sync_cpu);
     void free_surface_resources();
     void free_color_buffer(ColorBuffer&);
     void wait_for_copy_out_of_upload_color_buffer();
@@ -113,7 +114,7 @@ private:
 #endif
 #ifdef ENABLE_WEBGL
     void allocate_cpu_painting_surface(ColorBuffer&);
-    void copy_default_framebuffer_to_cpu_painting_surface();
+    void copy_default_framebuffer_to_cpu_painting_surface(Gfx::PaintingSurface&);
 #endif
 };
 

@@ -46,6 +46,9 @@ struct PaintingSurface::Impl {
     bool wraps_shared_image { false };
     Function<void(PaintingSurface&)> on_flush {};
     PixelRange pixel_range { PixelRange::Standard };
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    RefPtr<SkiaBackendContext::Submission> last_read {};
+#endif
 };
 
 void PaintingSurface::destroy_impl(void* impl)
@@ -358,6 +361,30 @@ void PaintingSurface::write_from_bitmap(Bitmap const& bitmap, IntPoint destinati
     impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
 }
 
+template<>
+sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
+{
+    auto& state = impl();
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (state.wraps_shared_image)
+        state.last_read = state.context->pending_submission();
+#endif
+    return state.surface->makeImageSnapshot();
+}
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+void PaintingSurface::wait_for_pending_reads()
+{
+    auto& state = impl();
+    auto read = move(state.last_read);
+    if (!read || read->finished)
+        return;
+    state.context->check_async_work_completion();
+    if (!read->finished)
+        state.context->flush_and_submit(*this);
+}
+#endif
+
 void PaintingSurface::copy_from_surface(PaintingSurface& source)
 {
     source.flush();
@@ -371,7 +398,7 @@ void PaintingSurface::copy_from_surface(PaintingSurface& source)
         return;
     }
 
-    auto image = source.impl().surface->makeImageSnapshot();
+    auto image = source.sk_image_snapshot<sk_sp<SkImage>>();
     if (!image)
         return;
 
@@ -411,12 +438,6 @@ SkSurface& PaintingSurface::sk_surface() const
 void PaintingSurface::notify_content_will_change()
 {
     impl().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
-}
-
-template<>
-sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
-{
-    return impl().surface->makeImageSnapshot();
 }
 
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const
