@@ -29,8 +29,6 @@ extern "C" {
 #include <LibGfx/SharedImageBuffer.h>
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <LibGfx/VulkanImage.h>
-#    include <gpu/ganesh/GrDirectContext.h>
-#    include <gpu/ganesh/vk/GrVkBackendSemaphore.h>
 #    include <unistd.h>
 #endif
 #include <Compositor/OpenGLContext.h>
@@ -371,6 +369,11 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
             destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
             dup_native_fence_fd = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
         }
+        bool const egl_native_fence = create_sync && destroy_sync && dup_native_fence_fd;
+        bool const vk_ext_sem_fd = skia_backend_context->vulkan_context().supports_external_semaphore_fd;
+        dbgln("Compositor: WebGL->Skia sync: {} (EGL_ANDROID_native_fence_sync={}, VK_KHR_external_semaphore_fd={})",
+            (egl_native_fence && vk_ext_sem_fd) ? "EGL native fence"sv : "glFinish() fallback"sv,
+            egl_native_fence, vk_ext_sem_fd);
         pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
         if (!pfn_egl_query_dma_buf_formats_ext) {
             dbgln("eglQueryDmaBufFormatsEXT unavailable");
@@ -838,54 +841,27 @@ void OpenGLContext::make_current()
 }
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
-static bool wait_for_webgl_frame(OpenGLContext::Impl& impl, Gfx::SkiaBackendContext& backend)
+static int export_webgl_frame_fence_fd(OpenGLContext::Impl& impl, Gfx::SkiaBackendContext& backend)
 {
     auto const& vk = backend.vulkan_context();
     auto const& egl = impl.ext_procs;
     if (!egl.supports_native_fence_sync || !vk.supports_external_semaphore_fd)
-        return false;
+        return -1;
 
     auto sync = egl.create_sync(impl.display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
     if (sync == EGL_NO_SYNC_KHR)
-        return false;
+        return -1;
     // The flush creates the native fence backing the EGL sync.
     glFlush();
     auto fd = egl.dup_native_fence_fd(impl.display, sync);
     auto destroyed = egl.destroy_sync(impl.display, sync);
     if (fd < 0)
-        return false;
+        return -1;
     if (!destroyed) {
         close(fd);
-        return false;
+        return -1;
     }
-
-    VkSemaphoreCreateInfo create_info {};
-    create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    VkSemaphore semaphore = VK_NULL_HANDLE;
-    if (vkCreateSemaphore(vk.logical_device, &create_info, nullptr, &semaphore) != VK_SUCCESS) {
-        close(fd);
-        return false;
-    }
-
-    VkImportSemaphoreFdInfoKHR import_info {};
-    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-    import_info.semaphore = semaphore;
-    import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-    import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    import_info.fd = fd;
-    if (vk.ext_procs.import_semaphore_fd(vk.logical_device, &import_info) != VK_SUCCESS) {
-        close(fd);
-        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
-        return false;
-    }
-
-    // Vulkan owns the fd after import. Skia takes the semaphore only if it accepts the wait.
-    auto backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
-    if (!backend.sk_context()->wait(1, &backend_semaphore, true)) {
-        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
-        return false;
-    }
-    return true;
+    return fd;
 }
 #endif
 
@@ -910,8 +886,14 @@ void OpenGLContext::flush_current_drawing_buffer([[maybe_unused]] bool sync_cpu)
     else
         eglWaitUntilWorkScheduledANGLE(m_impl->display);
 #    elif defined(USE_VULKAN_DMABUF_IMAGES)
-    if (sync_cpu || m_impl->uses_cpu_painting_surface || !m_skia_backend_context || !wait_for_webgl_frame(*m_impl, *m_skia_backend_context))
+    if (sync_cpu || m_impl->uses_cpu_painting_surface || !m_skia_backend_context) {
         glFinish();
+    } else if (int fence_fd = export_webgl_frame_fence_fd(*m_impl, *m_skia_backend_context); fence_fd >= 0) {
+        m_impl->color_buffers[m_impl->drawing_color_buffer_index].painting_surface->set_pending_write_fence_fd(fence_fd);
+    } else {
+        glFinish();
+        m_impl->color_buffers[m_impl->drawing_color_buffer_index].painting_surface->set_pending_write_fence_fd(-1);
+    }
 #    else
     glFinish();
 #    endif
@@ -948,7 +930,7 @@ void OpenGLContext::present_drawing_buffer([[maybe_unused]] bool preserve_drawin
         return;
     }
     m_impl->presented_copy = nullptr;
-    // Drain any outstanding read of the buffer we are about to reuse before queuing the new frame's wait.
+    // Drain any outstanding read of the buffer we are about to reuse before drawing into it again.
     next_color_buffer.painting_surface->wait_for_pending_reads();
     flush_current_drawing_buffer(false);
 #    endif
