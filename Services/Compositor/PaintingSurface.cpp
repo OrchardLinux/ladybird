@@ -26,8 +26,10 @@
 #    include <gpu/ganesh/mtl/GrMtlBackendSurface.h>
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
 #    include <LibGfx/VulkanImage.h>
+#    include <gpu/ganesh/vk/GrVkBackendSemaphore.h>
 #    include <gpu/ganesh/vk/GrVkBackendSurface.h>
 #    include <gpu/ganesh/vk/GrVkTypes.h>
+#    include <unistd.h>
 #elif defined(USE_DIRECTX)
 #    include <AK/Windows.h>
 #    include <LibGfx/D3DSharedTexture.h>
@@ -48,12 +50,18 @@ struct PaintingSurface::Impl {
     PixelRange pixel_range { PixelRange::Standard };
 #ifdef USE_VULKAN_DMABUF_IMAGES
     RefPtr<SkiaBackendContext::Submission> last_read {};
+    int pending_write_fence_fd { -1 };
+    bool write_fence_failed { false };
 #endif
 };
 
 void PaintingSurface::destroy_impl(void* impl)
 {
     auto* surface_impl = static_cast<PaintingSurface::Impl*>(impl);
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (surface_impl->pending_write_fence_fd >= 0)
+        close(surface_impl->pending_write_fence_fd);
+#endif
     // NB: The surface may draw into the pixels of the bitmap, so it goes first.
     surface_impl->surface = nullptr;
     delete surface_impl;
@@ -312,6 +320,10 @@ PixelRange PaintingSurface::pixel_range() const
 
 void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position, ColorSpace const& color_space) const
 {
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    if (!consume_pending_write_fence())
+        return;
+#endif
     auto color_type = to_skia_color_type(bitmap.format());
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
@@ -366,6 +378,8 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
     auto& state = impl();
 #ifdef USE_VULKAN_DMABUF_IMAGES
+    if (!consume_pending_write_fence())
+        return {};
     if (state.wraps_shared_image)
         state.last_read = state.context->pending_submission();
 #endif
@@ -373,6 +387,55 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 }
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
+void PaintingSurface::set_pending_write_fence_fd(int fd)
+{
+    auto& state = impl();
+    if (state.pending_write_fence_fd >= 0)
+        close(state.pending_write_fence_fd);
+    state.pending_write_fence_fd = fd;
+    state.write_fence_failed = false;
+}
+
+bool PaintingSurface::consume_pending_write_fence() const
+{
+    auto& state = impl();
+    if (state.pending_write_fence_fd < 0)
+        return !state.write_fence_failed;
+
+    // If import or the wait fails, subsequent reads must also skip this frame.
+    state.write_fence_failed = true;
+    int fd = exchange(state.pending_write_fence_fd, -1);
+    auto const& vk = state.context->vulkan_context();
+    VkSemaphoreCreateInfo create_info {};
+    create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(vk.logical_device, &create_info, nullptr, &semaphore) != VK_SUCCESS) {
+        close(fd);
+        return false;
+    }
+
+    VkImportSemaphoreFdInfoKHR import_info {};
+    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+    import_info.semaphore = semaphore;
+    import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    import_info.fd = fd;
+    if (vk.ext_procs.import_semaphore_fd(vk.logical_device, &import_info) != VK_SUCCESS) {
+        close(fd);
+        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
+        return false;
+    }
+
+    // Vulkan owns the fd after import. Skia takes the semaphore only if it accepts the wait.
+    auto backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
+    if (!state.context->sk_context()->wait(1, &backend_semaphore, true)) {
+        vkDestroySemaphore(vk.logical_device, semaphore, nullptr);
+        return false;
+    }
+    state.write_fence_failed = false;
+    return true;
+}
+
 void PaintingSurface::wait_for_pending_reads()
 {
     auto& state = impl();
