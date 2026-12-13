@@ -126,6 +126,35 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage(NonnullRefPt
         SkColorSpace::MakeSRGB(), &properties, release_vulkan_image, vulkan_image.ptr());
     return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
 }
+
+NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_vkimage_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing text_antialiasing)
+{
+    IntSize size(vulkan_image->info.extent.width, vulkan_image->info.extent.height);
+    GrVkImageInfo info = {
+        .fImage = vulkan_image->image,
+        .fAlloc = {}, // we're managing the memory ourselves
+        .fImageTiling = vulkan_image->info.tiling,
+        .fImageLayout = vulkan_image->info.layout,
+        .fFormat = vulkan_image->info.format,
+        .fImageUsageFlags = vulkan_image->info.usage,
+        .fSampleCount = 1,
+        .fLevelCount = 1,
+        .fCurrentQueueFamily = VK_QUEUE_FAMILY_IGNORED,
+        .fProtected = skgpu::Protected::kNo,
+        .fYcbcrConversionInfo = {},
+        .fSharingMode = vulkan_image->info.sharing_mode,
+    };
+    auto backend_texture = GrBackendTextures::MakeVk(size.width(), size.height(), info);
+    // Skia releases this reference through the callback even if wrapping fails.
+    vulkan_image->ref();
+    auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, text_antialiasing == TextAntialiasing::LCD);
+    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendTexture(context->sk_context(), backend_texture, origin_to_sk_origin(origin),
+        /* sampleCnt */ 1, vk_format_to_sk_color_type(vulkan_image->info.format),
+        SkColorSpace::MakeSRGB(), &properties, release_vulkan_image, vulkan_image.ptr());
+    if (!surface)
+        return create_from_vkimage(move(context), move(vulkan_image), origin, text_antialiasing);
+    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+}
 #endif
 
 #ifdef USE_DIRECTX
