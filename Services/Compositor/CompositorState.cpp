@@ -1485,6 +1485,8 @@ void CompositorState::finish_gpu_work()
 #endif
 }
 
+static thread_local Vector<u64, 4>* s_completed_gpu_work_tokens_during_poll { nullptr };
+
 u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
 {
     auto token = m_next_gpu_work_token++;
@@ -1493,6 +1495,10 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
         if (self->m_frame_being_submitted == token)
             self->m_frame_submitted_with_no_gpu_work_in_flight = token;
+        if (s_completed_gpu_work_tokens_during_poll) {
+            s_completed_gpu_work_tokens_during_poll->append(token);
+            return;
+        }
         event_loop.deferred_invoke([self, token] {
             self->gpu_work_finished(token);
         });
@@ -1588,8 +1594,14 @@ void CompositorState::check_gpu_completions()
         return;
     }
 
-    if (m_skia_backend_context)
+    NonnullRefPtr protect = *this;
+    Vector<u64, 4> completed_tokens;
+    if (m_skia_backend_context) {
+        TemporaryChange collect { s_completed_gpu_work_tokens_during_poll, &completed_tokens };
         m_skia_backend_context->check_async_work_completion();
+    }
+    for (auto token : completed_tokens)
+        gpu_work_finished(token);
 
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
@@ -1605,6 +1617,7 @@ VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> displ
 {
     return *m_vsync_schedulers_by_display.ensure(display_id, [this, display_id] {
         return create_vsync_scheduler(display_id, [this, display_id](MonotonicTime frame_time) {
+            check_gpu_completions();
             RustFFI::compositor_core_vsync(m_core, display_id.has_value(), display_id.value_or(0), frame_time.nanoseconds(), now_nanoseconds());
         });
     });
