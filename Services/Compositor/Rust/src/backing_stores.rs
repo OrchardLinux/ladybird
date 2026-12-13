@@ -253,11 +253,13 @@ impl BackingStore {
 const MAXIMUM_BACKING_STORE_COUNT: usize = 8;
 const RESIZE_PADDING: i32 = 256;
 
-// A store shown on screen is let go of when the next one is shown, but on macOS the window server is handed the surface
-// itself, and keeps reading it until it has composited the replacement. A third store lets the compositor keep
-// rendering through that window instead of waiting for it.
+// A store shown on screen is let go of when the next one is shown, but the window server keeps reading it until it has
+// composited the replacement: on macOS it is handed the surface itself, and a Wayland compositor releases a buffer only
+// once the next one replaced it on screen. With two stores, each frame then waits for that release, and an animation
+// gets every other display refresh. A third store lets the compositor keep rendering through that window instead of
+// waiting for it.
 fn backing_store_count_for(publication: StorePublication) -> usize {
-    if cfg!(target_os = "macos") && publication != StorePublication::Unpublished {
+    if publication != StorePublication::Unpublished {
         return 3;
     }
     2
