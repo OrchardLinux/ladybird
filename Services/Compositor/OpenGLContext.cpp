@@ -554,7 +554,7 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
         return false;
     }
     auto vulkan_image = vulkan_image_or_error.release_value();
-    color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage(*m_skia_backend_context, vulkan_image, origin);
+    color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage_also_drawn_from(*m_skia_backend_context, vulkan_image, origin);
 
     EGLAttrib attribs[] = {
         EGL_WIDTH,

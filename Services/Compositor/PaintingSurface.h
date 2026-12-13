@@ -75,6 +75,9 @@ public:
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
     static NonnullRefPtr<PaintingSurface> create_from_vkimage(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing = TextAntialiasing::Grayscale);
+    // Over the image as one that is drawn from as well as into, so that a snapshot of the surface shares the texture
+    // instead of copying it.
+    static NonnullRefPtr<PaintingSurface> create_from_vkimage_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<VulkanImage> vulkan_image, Origin origin, TextAntialiasing = TextAntialiasing::Grayscale);
 #endif
 
 #ifdef USE_DIRECTX
