@@ -56,6 +56,7 @@ pub(super) fn constraints(func: &Func, value: Value) -> Constraints {
             constraints.inputs[2] = Input::RegisterOrConstant;
         }
         Op::CheckFunction => constraints.temps = [Temp::Gpr, Temp::Gpr],
+        Op::AtomicRmw | Op::AtomicCompareExchange => constraints.temps[0] = Temp::Gpr,
         Op::CheckedAddress => {
             let size = 1u64 << (node.flags & 7);
             let offset = func.node(node.args[2]).constant();

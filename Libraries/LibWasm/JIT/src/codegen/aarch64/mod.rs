@@ -159,6 +159,7 @@ pub struct CodeGenerator<'a> {
     /// The block whose code is being generated.
     block: BlockId,
     exception_sites: Vec<u32>,
+    has_lse: bool,
 }
 
 impl<'a> CodeGenerator<'a> {
@@ -182,6 +183,10 @@ impl<'a> CodeGenerator<'a> {
             frame_size: size.next_multiple_of(16),
             block: 0,
             exception_sites: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            has_lse: std::arch::is_aarch64_feature_detected!("lse"),
+            #[cfg(not(target_arch = "aarch64"))]
+            has_lse: false,
         }
     }
 
