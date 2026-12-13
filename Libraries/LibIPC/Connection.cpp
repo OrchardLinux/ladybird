@@ -55,8 +55,10 @@ ConnectionBase::ConnectionBase(IPC::Stub& local_stub, NonnullOwnPtr<Transport> t
 {
     m_transport->set_up_read_hook([this] {
         NonnullRefPtr protect = *this;
+        bool continuation_already_scheduled = m_handle_messages_scheduled;
         drain_messages_from_peer();
-        handle_messages();
+        if (!continuation_already_scheduled)
+            handle_messages();
     });
 }
 
@@ -173,6 +175,7 @@ void ConnectionBase::shutdown()
         return;
     m_died = true;
     m_dispatch_paused = false;
+    m_handle_messages_scheduled = false;
     m_transport->close();
 
     m_unprocessed_messages.clear();
@@ -218,13 +221,30 @@ void ConnectionBase::dispatch_pending_messages()
     VERIFY(m_owner_thread_id.is_current_thread());
     m_transport->wait_until_incoming_is_current();
     drain_messages_from_peer();
-    handle_messages();
+    handle_messages(RespectDispatchTimeBudget::No);
 }
 
 void ConnectionBase::set_message_readiness_check(Function<bool(Message const&)> check)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     m_is_message_ready = move(check);
+}
+
+void ConnectionBase::set_max_dispatch_slice(AK::Duration slice)
+{
+    VERIFY(m_owner_thread_id.is_current_thread());
+    m_max_dispatch_slice = slice;
+}
+
+void ConnectionBase::schedule_handle_messages()
+{
+    if (m_handle_messages_scheduled || m_dispatch_paused || m_died || m_unprocessed_messages.is_empty())
+        return;
+    m_handle_messages_scheduled = true;
+    deferred_invoke([this] {
+        m_handle_messages_scheduled = false;
+        handle_messages();
+    });
 }
 
 void ConnectionBase::resume_handling_messages()
@@ -237,13 +257,13 @@ void ConnectionBase::resume_handling_messages()
     handle_messages();
 }
 
-void ConnectionBase::handle_messages()
+void ConnectionBase::handle_messages(RespectDispatchTimeBudget respect_budget)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     if (m_died || m_dispatch_paused)
         return;
-    if (m_is_message_ready && !m_dispatching_message_batches.is_empty()) {
-        // An older batch still owns the head of a connection whose dispatch may pause.
+    if ((m_is_message_ready || m_max_dispatch_slice.has_value()) && !m_dispatching_message_batches.is_empty()) {
+        // An older batch still owns the head of a connection whose dispatch may pause or yield.
         m_dispatch_deferred = true;
         return;
     }
@@ -251,9 +271,11 @@ void ConnectionBase::handle_messages()
     m_dispatching_message_batches.append(messages.span());
     ScopeGuard remove_batch = [&] {
         m_dispatching_message_batches.take_last();
-        if (exchange(m_dispatch_deferred, false) && !m_dispatch_paused && !m_died && !m_unprocessed_messages.is_empty())
-            deferred_invoke([this] { handle_messages(); });
+        if (exchange(m_dispatch_deferred, false))
+            schedule_handle_messages();
     };
+    auto const slice_budget = respect_budget == RespectDispatchTimeBudget::Yes ? m_max_dispatch_slice : Optional<AK::Duration> {};
+    auto const slice_start = slice_budget.has_value() ? MonotonicTime::now() : MonotonicTime {};
     for (size_t index = 0; index < messages.size(); ++index) {
         auto& message = messages[index];
         if (!message)
@@ -294,6 +316,15 @@ void ConnectionBase::handle_messages()
         if (auto response = handler_result.release_value()) {
             if (auto post_result = post_message(*response); post_result.is_error())
                 dbgln("IPC::ConnectionBase::handle_messages: {}", post_result.error());
+        }
+
+        if (slice_budget.has_value() && index + 1 < messages.size() && MonotonicTime::now() - slice_start >= *slice_budget) {
+            messages.remove(0, index + 1);
+            messages.remove_all_matching([](auto const& queued) { return !queued; });
+            messages.extend(move(m_unprocessed_messages));
+            m_unprocessed_messages = move(messages);
+            m_dispatch_deferred = true;
+            return;
         }
     }
 }
@@ -336,11 +367,7 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
         return PeerEOF::Yes;
     }
 
-    if (!m_dispatch_paused && !m_unprocessed_messages.is_empty()) {
-        deferred_invoke([this] {
-            handle_messages();
-        });
-    }
+    schedule_handle_messages();
 
     if (schedule_shutdown == Transport::ShouldShutdown::Yes) {
         deferred_invoke([this] {

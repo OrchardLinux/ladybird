@@ -20,6 +20,7 @@ ConnectionFromWebContent::ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>
     set_message_readiness_check([this](IPC::Message const& message) {
         return m_compositor_state->is_web_content_message_ready(m_web_content_client_id, message.message_id());
     });
+    set_max_dispatch_slice(AK::Duration::from_milliseconds(4));
 }
 
 void ConnectionFromWebContent::did_parse_raw_message(IPC::RawMessage& message)

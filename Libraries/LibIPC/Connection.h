@@ -164,6 +164,10 @@ protected:
     // says no, the connection handles nothing more, that message or what arrived after it, until
     // resume_handling_messages(). What arrives meanwhile queues behind, in order. Both run on the owner thread.
     void set_message_readiness_check(Function<bool(Message const&)>);
+    // Caps how long one event-loop turn spends dispatching queued messages on this connection before yielding so timers
+    // and other connections can run. At least one message is always handled per turn, and dispatch_pending_messages()
+    // ignores the budget.
+    void set_max_dispatch_slice(AK::Duration);
     void resume_handling_messages();
 
     ErrorOr<void> post_sync_request(Message const&);
@@ -174,10 +178,15 @@ protected:
         No,
         Yes
     };
+    enum class RespectDispatchTimeBudget {
+        No,
+        Yes,
+    };
     PeerEOF drain_messages_from_peer();
     void did_find_transport_closed_during_sync_request();
 
-    void handle_messages();
+    void schedule_handle_messages();
+    void handle_messages(RespectDispatchTimeBudget = RespectDispatchTimeBudget::Yes);
 
     bool send_raw_sync_request(MessageBuffer&, u32 response_endpoint_magic, i32 response_message_id, Function<void(FfiRawMessage)> const& hand_over_response);
     static bool send_sync_request_from_rust(void* connection, ReadonlyBytes, ReadonlySpan<RawAttachment>, u32 response_endpoint_magic, i32 response_message_id, void* response_sink, void (*take_response)(void* response_sink, FfiRawMessage));
@@ -193,10 +202,12 @@ protected:
     Vector<OwnPtr<Message>> m_unprocessed_messages;
     Vector<Span<OwnPtr<Message>>> m_dispatching_message_batches;
     Function<bool(Message const&)> m_is_message_ready;
+    Optional<AK::Duration> m_max_dispatch_slice;
 
     u32 m_local_endpoint_magic { 0 };
     bool m_dispatch_paused { false };
     bool m_dispatch_deferred { false };
+    bool m_handle_messages_scheduled { false };
 
     bool m_peer_owns_this_process { false };
     bool m_is_waiting_for_sync_response { false };
