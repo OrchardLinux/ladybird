@@ -1462,6 +1462,11 @@ void ViewImplementation::reset_zoom()
         Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
 }
 
+void ViewImplementation::display_did_refresh(MonotonicTime refresh_time)
+{
+    Application::the().notify_compositor_display_refreshed(m_display_id, refresh_time);
+}
+
 void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     m_display_id = display_id;

@@ -1155,6 +1155,12 @@ void ConnectionFromUI::view_set_presents_from_cpu_memory(u64 view_id, bool prese
     }
 }
 
+void ConnectionFromUI::view_display_did_refresh(u64 view_id, i64 refresh_time_nanoseconds)
+{
+    if (auto* view = find_view(view_id))
+        view->display_did_refresh(MonotonicTime {} + AK::Duration::from_nanoseconds(refresh_time_nanoseconds));
+}
+
 void ConnectionFromUI::view_set_has_system_focus(u64 view_id, bool has_system_focus)
 {
     if (auto* view = find_view(view_id)) {

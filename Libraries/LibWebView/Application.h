@@ -331,6 +331,7 @@ public:
     bool handle_and_dispatch_pinch_event_in_compositor(Web::CompositorContextId, Web::PinchEvent const&);
     bool handle_and_dispatch_mouse_event_in_compositor(Web::CompositorContextId, Web::MouseEvent const&);
     void notify_compositor_presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
+    void notify_compositor_display_refreshed(Optional<u64> display_id, MonotonicTime refresh_time);
 
     Function<void()> on_compositor_process_death;
 

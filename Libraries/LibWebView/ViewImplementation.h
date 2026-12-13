@@ -382,6 +382,8 @@ public:
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
 
     Optional<u64> display_id() const { return m_display_id; }
+    // The display showed a frame of this view at @refresh_time (for compositors that tell only the view, as Wayland's).
+    void display_did_refresh(MonotonicTime refresh_time);
     double maximum_frames_per_second() const { return m_maximum_frames_per_second; }
     Optional<float> high_dynamic_range_headroom() const { return m_high_dynamic_range_headroom; }
     // Sends the display metadata to every page hosting documents of the tab.

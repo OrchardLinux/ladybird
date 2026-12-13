@@ -1923,6 +1923,15 @@ void Application::notify_compositor_presented_bitmap_ready_to_paint(Web::Composi
     m_compositor_presentation_client->async_presented_bitmap_ready_to_paint(context_id, bitmap_id);
 }
 
+void Application::notify_compositor_display_refreshed(Optional<u64> display_id, MonotonicTime refresh_time)
+{
+    if (!can_send_compositor_process_ipc(m_compositor_presentation_client))
+        return;
+    VERIFY(m_compositor_presentation_client);
+
+    m_compositor_presentation_client->async_display_did_refresh(display_id, refresh_time.nanoseconds());
+}
+
 void Application::crash_compositor_process()
 {
     if (!can_send_compositor_process_ipc(m_compositor_client)) {

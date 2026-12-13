@@ -33,6 +33,7 @@ private:
 
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
     virtual void take_frame_snapshot(Web::CompositorContextId, u64 request_id) override;
+    virtual void display_did_refresh(Optional<u64> display_id, i64 refresh_time_nanoseconds) override;
 
     bool is_bound_to(Web::CompositorContextId) const;
 

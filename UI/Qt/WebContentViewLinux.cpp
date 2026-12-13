@@ -1333,6 +1333,9 @@ bool WebContentView::create_page_surface()
     m_page_surface->on_ready_to_present = [this] {
         schedule_vulkan_window_update();
     };
+    m_page_surface->on_display_refresh = [this](MonotonicTime refresh_time) {
+        display_did_refresh(refresh_time);
+    };
     return true;
 }
 

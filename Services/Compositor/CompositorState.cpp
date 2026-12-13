@@ -1595,6 +1595,12 @@ void CompositorState::check_gpu_completions()
         m_gpu_completion_timer->stop();
 }
 
+void CompositorState::display_did_refresh(Optional<u64> display_id, MonotonicTime refresh_time)
+{
+    if (auto scheduler = m_vsync_schedulers_by_display.get(display_id); scheduler.has_value())
+        (*scheduler)->did_observe_display_refresh(refresh_time);
+}
+
 VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> display_id)
 {
     return *m_vsync_schedulers_by_display.ensure(display_id, [this, display_id] {

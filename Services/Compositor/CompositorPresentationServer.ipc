@@ -14,4 +14,6 @@ endpoint CompositorPresentationServer
     [RustReceiver] set_scrollbars_always_shown(bool always_shown) =|
     // Whether the user's scrolls jump to their destinations rather than animating there.
     [RustReceiver] set_reduces_motion(bool reduces_motion) =|
+    // When the display last refreshed, for platforms whose compositor tells only the presenting process (Wayland).
+    display_did_refresh(Optional<u64> display_id, i64 refresh_time_nanoseconds) =|
 }

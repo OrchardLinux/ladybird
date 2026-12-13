@@ -117,6 +117,8 @@ public:
 
     Function<void(u64 page_id, i32 bitmap_id)> on_backing_store_released;
     Function<void()> on_ready_to_present;
+    // When the display showed a frame of this surface, as the compositor tells it.
+    Function<void(MonotonicTime)> on_display_refresh;
 
 private:
     struct Globals {
@@ -169,7 +171,7 @@ private:
     static void buffer_failed(void*, zwp_linux_buffer_params_v1*);
     static void buffer_released(void*, wl_buffer*);
     static void overlay_buffer_released(void*, wl_buffer*);
-    static void frame_done(void*, wl_callback*, u32);
+    static void frame_done(void*, wl_callback*, u32 time_in_milliseconds);
 
     Globals m_globals;
     wl_surface* m_surface { nullptr };
@@ -192,6 +194,7 @@ private:
     u64 m_commit_count { 0 };
     wl_callback* m_frame_callback { nullptr };
     MonotonicTime m_frame_requested_at;
+    MonotonicTime m_last_frame_committed_at;
     bool m_presents_when_shown { false };
 
     Vector<NonnullOwnPtr<Buffer>> m_buffers;

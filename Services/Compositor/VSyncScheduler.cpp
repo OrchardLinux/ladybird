@@ -82,6 +82,31 @@ public:
         return *m_next_tick_time - frame_interval();
     }
 
+    // NB: A timer at the nominal rate drifts against the display: some refreshes got two frames and others none, and
+    //     animations stuttered. Each observed refresh pulls the grid a 64th of the way onto the display's, which
+    //     follows its phase without taking on the jitter of a compositor's timestamps (about 2 ms on labwc).
+    virtual void did_observe_display_refresh(MonotonicTime refresh_time) override
+    {
+        if (!m_next_tick_time.has_value())
+            return;
+        auto interval = frame_interval().to_nanoseconds();
+        auto offset = (*m_next_tick_time - refresh_time).to_nanoseconds() % interval;
+        if (offset < 0)
+            offset += interval;
+        auto error = offset > interval / 2 ? offset - interval : offset;
+        if (error == 0)
+            return;
+        auto corrected_tick_time = *m_next_tick_time - AK::Duration::from_nanoseconds(error / 64);
+        // NB: A refresh is observed about when the tick locked onto it is due. Pulled into the past, that tick would be
+        //     dropped for the next one, as the timer only fires ahead of now, and an animation repeated a frame several
+        //     times a second. A tick that is about to fire is corrected with the next refresh instead.
+        if (corrected_tick_time <= MonotonicTime::now() + AK::Duration::from_milliseconds(1))
+            return;
+        m_next_tick_time = corrected_tick_time;
+        if (m_timer->is_active())
+            arm_timer(MonotonicTime::now());
+    }
+
 private:
     void fire()
     {

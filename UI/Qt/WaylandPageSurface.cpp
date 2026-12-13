@@ -94,6 +94,7 @@ WaylandPageSurface::~WaylandPageSurface()
 {
     on_backing_store_released = nullptr;
     on_ready_to_present = nullptr;
+    on_display_refresh = nullptr;
     if (m_frame_callback)
         wl_callback_destroy(m_frame_callback);
     destroy_subsurface();
@@ -470,7 +471,7 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
 
     wl_surface_attach(m_surface, buffer->buffer, 0, 0);
     wl_surface_damage_buffer(m_surface, 0, 0, INT32_MAX, INT32_MAX);
-    // NB: The compositor answers when it shows this frame, and the next one waits for that (see above).
+    // NB: The compositor answers when it shows this frame, which tells the page's renderer when the display refreshes.
     if (!m_frame_callback) {
         static wl_callback_listener const frame_listener { .done = frame_done };
         m_frame_callback = wl_surface_frame(m_surface);
@@ -479,6 +480,7 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     }
     wl_surface_commit(m_surface);
     ++m_commit_count;
+    m_last_frame_committed_at = MonotonicTime::now();
     buffer->is_held_by_compositor = true;
     m_is_attached = true;
     m_presented_buffer = buffer;
@@ -487,13 +489,33 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     return PresentResult::Presented;
 }
 
-void WaylandPageSurface::frame_done(void* data, wl_callback* callback, u32)
+void WaylandPageSurface::frame_done(void* data, wl_callback* callback, u32 time_in_milliseconds)
 {
     auto& surface = *static_cast<WaylandPageSurface*>(data);
     wl_callback_destroy(callback);
     surface.m_frame_callback = nullptr;
     if (exchange(surface.m_presents_when_shown, false) && surface.on_ready_to_present)
         surface.on_ready_to_present();
+    // NB: The compositor answers a frame request only after a commit, so a refresh without a new frame went unreported
+    //     and the renderer's clock learned of only some refreshes. While the page animates (it showed a frame within the
+    //     last 250 ms), ask for the next refresh too.
+    if (!surface.m_frame_callback && surface.m_is_attached && surface.m_surface
+        && MonotonicTime::now() - surface.m_last_frame_committed_at < AK::Duration::from_milliseconds(250)) {
+        static wl_callback_listener const frame_listener { .done = frame_done };
+        surface.m_frame_callback = wl_surface_frame(surface.m_surface);
+        wl_callback_add_listener(surface.m_frame_callback, &frame_listener, &surface);
+        surface.m_frame_requested_at = MonotonicTime::now();
+        wl_surface_commit(surface.m_surface);
+    }
+    if (!surface.on_display_refresh)
+        return;
+
+    // NB: The timestamp is the compositor's CLOCK_MONOTONIC in milliseconds, wrapped to 32 bits.
+    auto now = MonotonicTime::now();
+    auto age_in_milliseconds = static_cast<u32>(static_cast<u32>(now.milliseconds()) - time_in_milliseconds);
+    if (age_in_milliseconds > 1000)
+        return;
+    surface.on_display_refresh(now - AK::Duration::from_milliseconds(age_in_milliseconds));
 }
 
 void WaylandPageSurface::hide()

@@ -50,4 +50,9 @@ void ConnectionFromPresentation::take_frame_snapshot(Web::CompositorContextId co
     async_did_take_frame_snapshot(request_id, move(snapshot));
 }
 
+void ConnectionFromPresentation::display_did_refresh(Optional<u64> display_id, i64 refresh_time_nanoseconds)
+{
+    m_compositor_state->display_did_refresh(display_id, MonotonicTime {} + AK::Duration::from_nanoseconds(refresh_time_nanoseconds));
+}
+
 }

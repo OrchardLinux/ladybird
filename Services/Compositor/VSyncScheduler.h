@@ -23,6 +23,8 @@ public:
     virtual void schedule(double refresh_rate) = 0;
     virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) = 0;
     virtual void did_receive_input_that_next_frame_shows() { }
+    // A time at which the display refreshed, for a scheduler that cannot observe the display itself.
+    virtual void did_observe_display_refresh(MonotonicTime) { }
 
 protected:
     VSyncScheduler() = default;
