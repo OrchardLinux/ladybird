@@ -280,6 +280,7 @@ struct PendingStackPreparation {
     keys: Option<PendingTileKeying>,
     live_frame_wait: Option<&'static str>,
     frames_meanwhile: u64,
+    ticks_waited_for_content: u64,
 }
 
 impl PendingStackPreparation {
@@ -296,6 +297,7 @@ impl PendingStackPreparation {
     fn finish(&mut self) {
         self.live_frame_wait = None;
         self.frames_meanwhile = 0;
+        self.ticks_waited_for_content = 0;
     }
 }
 
@@ -1206,6 +1208,19 @@ impl ContextPresenting {
             }
             damage
         } else {
+            // A frame drawn from the last stack while the new content's stack is being prepared shows the content of
+            // the previous frame, and the new content follows a moment later in a second frame. When the display
+            // takes the first one, an animation driven by the page repeats a frame and then skips one. Give the
+            // preparation one tick to finish: the frame is presented as soon as it does. Only a preparation slower
+            // than that gets frames of the last stack meanwhile, so animations of the compositor keep running.
+            let waits_for_new_content = self.pending_stack.live_frame_wait.is_none()
+                && self.pending_stack.frames_meanwhile == 0
+                && self.pending_stack.ticks_waited_for_content == 0;
+            if waits_for_new_content {
+                self.pending_stack.ticks_waited_for_content += 1;
+                self.pending_present_frame = Some(pending_frame);
+                return None;
+            }
             let live_damage = match self.pending_stack.live_frame_wait {
                 Some(reason) => Err(reason),
                 None => self
