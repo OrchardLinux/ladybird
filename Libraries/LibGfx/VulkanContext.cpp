@@ -158,7 +158,14 @@ bool device_can_sample_through_ycbcr_conversion(VkPhysicalDevice physical_device
     return ycbcr_conversion_features.samplerYcbcrConversion == VK_TRUE;
 }
 
-static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion, ReadonlySpan<char const*> enabled_extensions)
+static bool device_can_blend_dual_source(VkPhysicalDevice physical_device)
+{
+    VkPhysicalDeviceFeatures features {};
+    vkGetPhysicalDeviceFeatures(physical_device, &features);
+    return features.dualSrcBlend == VK_TRUE;
+}
+
+static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion, bool enable_dual_source_blending, ReadonlySpan<char const*> enabled_extensions)
 {
     VkDevice device;
 
@@ -198,6 +205,9 @@ static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device,
     VkPhysicalDeviceFeatures2 features {};
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features.pNext = &ycbcr_conversion_features;
+    // Without it Skia blends with coverage under modes such as kSrc by reading the destination in the shader, through an
+    // input attachment, which costs a barrier per draw and which some drivers do not compile (Mesa's PowerVR on the A9).
+    features.features.dualSrcBlend = enable_dual_source_blending ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo create_device_info {};
     create_device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -275,8 +285,9 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
 
     uint32_t graphics_queue_family = 0;
     auto can_sample_through_ycbcr_conversion = device_can_sample_through_ycbcr_conversion(physical_device);
+    auto can_blend_dual_source = device_can_blend_dual_source(physical_device);
     auto enabled_extensions = device_extensions_to_enable(physical_device);
-    auto* logical_device = TRY(create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, enabled_extensions));
+    auto* logical_device = TRY(create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, can_blend_dual_source, enabled_extensions));
     VkQueue graphics_queue;
     vkGetDeviceQueue(logical_device, graphics_queue_family, 0, &graphics_queue);
 
@@ -313,6 +324,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         .graphics_queue_family = graphics_queue_family,
         .enabled_device_extensions = move(enabled_extensions),
         .can_sample_through_ycbcr_conversion = can_sample_through_ycbcr_conversion,
+        .can_blend_dual_source = can_blend_dual_source,
 #ifdef USE_VULKAN_DMABUF_IMAGES
         .supports_external_semaphore_fd = import_semaphore_fd != nullptr,
         .command_pool = command_pool,
