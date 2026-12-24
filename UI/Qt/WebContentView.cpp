@@ -439,11 +439,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         auto const* pointer = event.pointer_data.ptr();
         if (!pointer || pointer->pointer_type != Web::PointerType::Touch || pointer->pointer_id != m_touch_pointer_id)
             return;
+        if (event.type == Web::MouseEvent::Type::MouseDown) {
+            touch_press_answered(result);
+            return;
+        }
         if (result != Web::EventResult::Cancelled)
             return;
-        // The page cancelled the touch (touchstart or touchmove), so it handles the touch itself.
-        if (first_is_one_of(event.type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove)
-            && first_is_one_of(m_touch_state, TouchState::Pending, TouchState::Panning)) {
+        // The page cancelled a touchmove, so it handles the touch itself.
+        if (event.type == Web::MouseEvent::Type::MouseMove && first_is_one_of(m_touch_state, TouchState::Pending, TouchState::Panning)) {
             if (m_touch_state == TouchState::Panning)
                 end_touch_scroll();
             m_touch_state = TouchState::PageOwns;
@@ -3553,6 +3556,65 @@ void WebContentView::end_touch_selection(bool open_menu)
     send_touch_mouse(Web::MouseEvent::Type::MouseUp, position, global_position, Web::UIEvents::MouseButton::Secondary, Web::UIEvents::MouseButton::None, 1);
 }
 
+// The page answers the press of a touch with where the touch may pan: nowhere if the page cancelled its touchstart or
+// touch-action allows no panning where the touch began, or only along the axis touch-action allows.
+void WebContentView::touch_press_answered(Web::EventResult result)
+{
+    switch (result) {
+    case Web::EventResult::Cancelled:
+        m_touch_panning = TouchPanning::None;
+        break;
+    case Web::EventResult::TouchPansOnlyHorizontally:
+        m_touch_panning = TouchPanning::Horizontal;
+        break;
+    case Web::EventResult::TouchPansOnlyVertically:
+        m_touch_panning = TouchPanning::Vertical;
+        break;
+    default:
+        m_touch_panning = TouchPanning::Both;
+        break;
+    }
+    if (m_touch_state != TouchState::Pending)
+        return;
+    if (m_touch_panning == TouchPanning::None) {
+        m_touch_state = TouchState::PageOwns;
+        m_touch_long_press_timer.stop();
+        return;
+    }
+    // A finger that went past the slop before the page answered pans now, if it may.
+    if (touch_length(m_touch_last_position - m_touch_start_position) >= touch_slop)
+        start_touch_pan_or_leave_touch_to_page();
+}
+
+// A touch past the slop pans the page along the way the finger went, if the page allows that, and panning takes the
+// touch over from the page. Otherwise the page keeps the touch. Returns whether the touch pans.
+bool WebContentView::start_touch_pan_or_leave_touch_to_page()
+{
+    auto moved = m_touch_last_position - m_touch_start_position;
+    bool mostly_horizontal = std::abs(moved.x()) >= std::abs(moved.y());
+    bool may_pan = m_touch_panning == TouchPanning::Both
+        || (m_touch_panning == TouchPanning::Horizontal && mostly_horizontal)
+        || (m_touch_panning == TouchPanning::Vertical && !mostly_horizontal);
+    m_touch_long_press_timer.stop();
+    if (!may_pan) {
+        m_touch_state = TouchState::PageOwns;
+        return false;
+    }
+    send_touch_pointer(Web::MouseEvent::Type::MouseCancel, m_touch_last_position, m_touch_last_global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
+    m_touch_state = TouchState::Panning;
+    if (m_touch_panning == TouchPanning::Vertical || std::abs(moved.y()) > 2 * std::abs(moved.x()))
+        m_touch_lock_y = true;
+    else if (m_touch_panning == TouchPanning::Horizontal || std::abs(moved.x()) > 2 * std::abs(moved.y()))
+        m_touch_lock_x = true;
+    auto scroll = -moved;
+    if (m_touch_lock_y)
+        scroll.setX(0);
+    if (m_touch_lock_x)
+        scroll.setY(0);
+    send_touch_scroll(scroll, Web::ScrollGesturePhase::Ongoing);
+    return true;
+}
+
 void WebContentView::handle_touch_event(QTouchEvent& event)
 {
     auto now = m_touch_clock.elapsed();
@@ -3584,6 +3646,7 @@ void WebContentView::handle_touch_event(QTouchEvent& event)
         m_touch_samples.clear();
         m_touch_samples.append({ now, point.position() });
         m_touch_state = TouchState::Pending;
+        m_touch_panning = TouchPanning::Unanswered;
         m_touch_long_press_timer.start();
         hide_tooltip();
         send_touch_pointer(Web::MouseEvent::Type::MouseMove, point.position(), point.globalPosition(), Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
@@ -3664,24 +3727,13 @@ void WebContentView::handle_touch_event(QTouchEvent& event)
             auto moved = position - m_touch_start_position;
             m_touch_last_position = position;
             m_touch_last_global_position = global_position;
-            if (touch_length(moved) < touch_slop) {
-                send_touch_pointer(Web::MouseEvent::Type::MouseMove, position, global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary);
-                break;
+            if (touch_length(moved) >= touch_slop) {
+                m_touch_long_press_timer.stop();
+                // Until the page has answered the press, the page has the touch.
+                if (m_touch_panning != TouchPanning::Unanswered && start_touch_pan_or_leave_touch_to_page())
+                    break;
             }
-            // Panning takes the touch over from the page.
-            m_touch_long_press_timer.stop();
-            send_touch_pointer(Web::MouseEvent::Type::MouseCancel, position, global_position, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None);
-            m_touch_state = TouchState::Panning;
-            if (std::abs(moved.y()) > 2 * std::abs(moved.x()))
-                m_touch_lock_y = true;
-            else if (std::abs(moved.x()) > 2 * std::abs(moved.y()))
-                m_touch_lock_x = true;
-            auto scroll = -moved;
-            if (m_touch_lock_y)
-                scroll.setX(0);
-            if (m_touch_lock_x)
-                scroll.setY(0);
-            send_touch_scroll(scroll, Web::ScrollGesturePhase::Ongoing);
+            send_touch_pointer(Web::MouseEvent::Type::MouseMove, position, global_position, Web::UIEvents::MouseButton::Primary, Web::UIEvents::MouseButton::Primary);
             break;
         }
         case TouchState::Panning: {

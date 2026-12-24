@@ -21,6 +21,7 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Clipboard/ClipboardEvent.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
@@ -4523,6 +4524,68 @@ void EventHandler::update_pointer_hover(Layout::BegunRead const& read, PointerSt
 }
 
 // https://w3c.github.io/touch-events/#touchevent-interface
+// The directions one element's touch-action allows a touch to pan in.
+static AllowedTouchPanning allowed_touch_panning_from(CSS::StyleValue const& touch_action)
+{
+    auto allows = [](CSS::Keyword keyword) -> AllowedTouchPanning {
+        switch (keyword) {
+        case CSS::Keyword::Auto:
+        case CSS::Keyword::Manipulation:
+            return {};
+        // FIXME: Pan only in the one direction that pan-left, pan-right, pan-up and pan-down allow.
+        case CSS::Keyword::PanX:
+        case CSS::Keyword::PanLeft:
+        case CSS::Keyword::PanRight:
+            return { .horizontal = true, .vertical = false };
+        case CSS::Keyword::PanY:
+        case CSS::Keyword::PanUp:
+        case CSS::Keyword::PanDown:
+            return { .horizontal = false, .vertical = true };
+        default:
+            return { .horizontal = false, .vertical = false };
+        }
+    };
+    if (!touch_action.is_value_list())
+        return allows(touch_action.to_keyword());
+    AllowedTouchPanning allowed { .horizontal = false, .vertical = false };
+    for (auto const& value : touch_action.as_value_list().values()) {
+        auto value_allows = allows(value->to_keyword());
+        allowed.horizontal |= value_allows.horizontal;
+        allowed.vertical |= value_allows.vertical;
+    }
+    return allowed;
+}
+
+// https://w3c.github.io/pointerevents/#determining-supported-direct-manipulation-behavior
+// A touch that begins on the node may pan in the directions that the touch-action of every element from the node up to
+// its nearest scroll container allows: the intersection of their values.
+AllowedTouchPanning allowed_touch_panning_for(Layout::BegunRead const& read, DOM::Node const& node)
+{
+    AllowedTouchPanning allowed;
+    auto const* element = as_if<DOM::Element>(node);
+    if (!element)
+        element = node.flat_tree_parent_element();
+    for (; element; element = element->flat_tree_parent_element()) {
+        auto const* layout_node = element->layout_node(read);
+        // https://w3c.github.io/pointerevents/#the-touch-action-css-property
+        // Applies to: all elements except: non-replaced inline elements, table rows, row groups, table columns, and
+        // column groups.
+        // FIXME: Leave out table rows, row groups, table columns and column groups too.
+        if (!layout_node || layout_node->is_inline_node())
+            continue;
+        if (auto style = element->computed_style()) {
+            if (auto touch_action = style->computed_style_value(CSS::PropertyID::TouchAction)) {
+                auto element_allows = allowed_touch_panning_from(*touch_action);
+                allowed.horizontal &= element_allows.horizontal;
+                allowed.vertical &= element_allows.vertical;
+            }
+        }
+        if (layout_node->is_scroll_container())
+            break;
+    }
+    return allowed;
+}
+
 bool EventHandler::dispatch_touch_event(PointerState& pointer, DOM::Node& target, Utf16FlyString const& name, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position)
 {
     auto original_target = GC::Ref<DOM::EventTarget> { target };
@@ -4882,6 +4945,13 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             }
         }
     }
+    // https://w3c.github.io/pointerevents/#determining-supported-direct-manipulation-behavior
+    // NB: The UI process pans the page with a touch. Where the touch began decides whether it may, before any listener
+    //     runs.
+    Optional<AllowedTouchPanning> allowed_touch_panning;
+    bool touch_event_canceled = false;
+    if (is_touch && name == UIEvents::EventNames::pointerdown)
+        allowed_touch_panning = allowed_touch_panning_for(read, *target);
     if (pointer.is_primary && !cancelled && pointer.properties.pointer_type != PointerType::Touch) {
         DOM::HoverEventData hover_data {
             .screen_position = screen_position,
@@ -4946,6 +5016,10 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             pointer.prevent_mouse_event = true;
             pointer.suppress_click = true;
         }
+        // https://w3c.github.io/touch-events/#cancelability
+        // If the event is canceled, a touchstart or touchmove keeps the touch from scrolling the page.
+        if (!allowed && touch_name.is_one_of(UIEvents::EventNames::touchstart, UIEvents::EventNames::touchmove))
+            touch_event_canceled = true;
         if (m_navigable->active_document() != document)
             return EventResult::Handled;
     }
@@ -5110,6 +5184,17 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             pointer.active = false;
             m_additional_pointers.remove(properties->pointer_id);
         }
+    }
+    // NB: The UI process lets the page keep a touch that may not pan the page, and pans along the one axis it may.
+    if (touch_event_canceled)
+        return EventResult::Cancelled;
+    if (allowed_touch_panning.has_value()) {
+        if (!allowed_touch_panning->horizontal && !allowed_touch_panning->vertical)
+            return EventResult::Cancelled;
+        if (!allowed_touch_panning->vertical)
+            return EventResult::TouchPansOnlyHorizontally;
+        if (!allowed_touch_panning->horizontal)
+            return EventResult::TouchPansOnlyVertically;
     }
     return EventResult::Handled;
 }

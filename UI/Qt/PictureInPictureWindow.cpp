@@ -97,7 +97,7 @@ public:
         // The window's controls, and its page's, show on hover, which works while Ladybird is in the background too.
         m_view->set_follows_mouse_while_inactive(true);
         m_view->on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
-            if (event.type == Web::MouseEvent::Type::MouseDown)
+            if (event.type == Web::MouseEvent::Type::MouseDown && !event.pointer_data.ptr())
                 page_did_handle_press(result);
         };
 

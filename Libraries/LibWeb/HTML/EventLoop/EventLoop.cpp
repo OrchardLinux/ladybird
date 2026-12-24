@@ -543,6 +543,8 @@ static InputRoutingDecision input_routing_decision_for_finished_input_event(Even
     case EventResult::Accepted:
         return InputRoutingDecision::FinishedAccepted;
     case EventResult::Handled:
+    case EventResult::TouchPansOnlyHorizontally:
+    case EventResult::TouchPansOnlyVertically:
         return InputRoutingDecision::FinishedHandled;
     case EventResult::Dropped:
         return InputRoutingDecision::FinishedDropped;

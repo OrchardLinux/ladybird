@@ -1971,10 +1971,12 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
     // A view can decide what a mouse event goes on to do by whether the page handled it, such as whether the page
     // claimed the press that starts a drag.
     if (auto const* mouse_event = event.get_pointer<Web::MouseEvent>()) {
-        if (mouse_event->pointer_data.ptr())
-            return;
         if (on_finish_handling_mouse_event)
             on_finish_handling_mouse_event(*mouse_event, event_result);
+        // NB: What follows is what a mouse's wheel and buttons do. A view decides what a touch or a pen does above, such
+        //     as whether a touch pans the page.
+        if (mouse_event->pointer_data.ptr())
+            return;
 
         // A zooming wheel step zooms the browser, unless the page cancelled its wheel event.
         if (mouse_event->type == Web::MouseEvent::Type::MouseWheel && event_result != Web::EventResult::Cancelled

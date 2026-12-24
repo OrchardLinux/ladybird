@@ -75,6 +75,14 @@ struct RemoteInputEventTarget {
     CSSPixelPoint position;
 };
 
+// The directions a touch may pan in, as the touch-action of where it began allows.
+struct AllowedTouchPanning {
+    bool horizontal { true };
+    bool vertical { true };
+};
+
+WEB_API AllowedTouchPanning allowed_touch_panning_for(Layout::BegunRead const&, DOM::Node const&);
+
 class WEB_API EventHandler {
     friend class AutoScrollHandler;
 

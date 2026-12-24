@@ -338,7 +338,7 @@ private:
 
     // Touch screens: one finger pans the page and flicks it on, a tap clicks, and a long press selects the word and
     // opens the context menu. The page receives the touch as pointer and touch events until panning takes it over, and
-    // keeps it if it cancels them.
+    // keeps it if it cancels them or its touch-action allows no panning the way the finger goes.
     enum class TouchState : u8 {
         Idle,
         Pending,
@@ -352,7 +352,17 @@ private:
         qint64 ms { 0 };
         QPointF position;
     };
+    // Where the page lets a touch pan, as it answered the touch's press.
+    enum class TouchPanning : u8 {
+        Unanswered,
+        Both,
+        Horizontal,
+        Vertical,
+        None,
+    };
     void handle_touch_event(QTouchEvent&);
+    void touch_press_answered(Web::EventResult);
+    bool start_touch_pan_or_leave_touch_to_page();
     void send_touch_pointer(Web::MouseEvent::Type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons);
     void send_touch_mouse(Web::MouseEvent::Type, QPointF position, QPointF global_position, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons, int click_count);
     void send_touch_scroll(QPointF delta, Web::ScrollGesturePhase);
@@ -362,6 +372,7 @@ private:
     void touch_glide_step();
     void touch_stop_glide();
     TouchState m_touch_state { TouchState::Idle };
+    TouchPanning m_touch_panning { TouchPanning::Unanswered };
     int m_touch_point_id { -1 };
     i32 m_touch_pointer_id { 0 };
     i32 m_touch_pointer_counter { 100 };

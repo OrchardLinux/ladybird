@@ -102,6 +102,8 @@ pub enum EventResult {
     Dropped,
     Cancelled,
     NothingToScroll,
+    TouchPansOnlyHorizontally,
+    TouchPansOnlyVertically,
 }
 
 /// Returns `result` from the function it is used in if it is Cancelled, as the C++ FIRE() macro does.
