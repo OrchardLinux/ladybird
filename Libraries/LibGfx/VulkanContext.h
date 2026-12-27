@@ -33,6 +33,8 @@ struct VulkanContext {
     uint32_t graphics_queue_family { 0 };
     Vector<char const*> enabled_device_extensions;
     bool can_sample_through_ycbcr_conversion { false };
+    // Whether the device blends with a second fragment output (dual-source blending), which it is created with when it can.
+    bool can_blend_dual_source { false };
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     bool supports_external_semaphore_fd { false };
     VkCommandPool command_pool { VK_NULL_HANDLE };

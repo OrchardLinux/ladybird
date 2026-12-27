@@ -419,6 +419,8 @@ RefPtr<SkiaBackendContext> SkiaBackendContext::create_vulkan_context(VulkanConte
     VkPhysicalDeviceFeatures2 features {};
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features.pNext = &ycbcr_conversion_features;
+    // Skia blends with a second fragment output only once it knows the device has dual-source blending enabled.
+    features.features.dualSrcBlend = vulkan_context.can_blend_dual_source ? VK_TRUE : VK_FALSE;
     backend_context.fDeviceFeatures2 = &features;
 
     backend_context.fMemoryAllocator = create_skia_vulkan_memory_allocator(vulkan_context);
