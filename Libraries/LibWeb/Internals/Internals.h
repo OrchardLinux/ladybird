@@ -78,6 +78,7 @@ public:
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
     WebIDL::UnsignedLongLong discard_decoded_image_frames();
     String decoded_image_frame_size(DOM::Element&);
+    String allowed_touch_panning(DOM::Element&);
     void set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds);
     WebIDL::UnsignedLongLong message_port_pending_outgoing_message_count(HTML::MessagePort&);
     bool html_collection_has_valid_cache(DOM::HTMLCollection&);

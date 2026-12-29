@@ -1,0 +1,13 @@
+plain: auto
+none: none
+child-of-none: none
+pan-y-in-pan-x: none
+auto-in-pan-x-pan-y: auto
+pinch-zoom: none
+manipulation: auto
+pan-left: pan-x
+pan-down-pinch-zoom: pan-y
+scroller: auto
+in-scroller: auto
+in-none-scroller: none
+inline-none: auto

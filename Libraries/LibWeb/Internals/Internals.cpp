@@ -475,6 +475,21 @@ String Internals::decoded_image_frame_size(DOM::Element& element)
     return MUST(String::formatted("{}x{}", frame->width(), frame->height()));
 }
 
+String Internals::allowed_touch_panning(DOM::Element& element)
+{
+    auto& document = element.document();
+    Layout::ForcedReadScope read { document };
+    document.update_layout(DOM::UpdateLayoutReason::Debugging);
+    auto allowed = allowed_touch_panning_for(read, element);
+    if (allowed.horizontal && allowed.vertical)
+        return "auto"_string;
+    if (allowed.horizontal)
+        return "pan-x"_string;
+    if (allowed.vertical)
+        return "pan-y"_string;
+    return "none"_string;
+}
+
 bool Internals::has_completed_initial_paint() const
 {
     return window().associated_document().font_computer().has_completed_initial_paint();

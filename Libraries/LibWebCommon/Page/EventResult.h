@@ -27,6 +27,11 @@ enum class EventResult {
     // The event was the first step of a touchpad gesture that the page did not cancel and that no scroller can take.
     // The UI process may use the gesture for itself.
     NothingToScroll,
+
+    // The event was the press of a touch that began where touch-action lets the touch pan the page only horizontally,
+    // or only vertically. The UI process may pan the page along that axis only.
+    TouchPansOnlyHorizontally,
+    TouchPansOnlyVertically,
 };
 
 }

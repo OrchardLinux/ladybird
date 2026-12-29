@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<style>
+div { width: 50px; height: 20px }
+</style>
+<div id="plain"></div>
+<div id="none" style="touch-action: none"><div id="child-of-none"></div></div>
+<div style="touch-action: pan-x"><div id="pan-y-in-pan-x" style="touch-action: pan-y"></div></div>
+<div style="touch-action: pan-x pan-y"><div id="auto-in-pan-x-pan-y"></div></div>
+<div id="pinch-zoom" style="touch-action: pinch-zoom"></div>
+<div id="manipulation" style="touch-action: manipulation"></div>
+<div id="pan-left" style="touch-action: pan-left"></div>
+<div id="pan-down-pinch-zoom" style="touch-action: pan-down pinch-zoom"></div>
+<div style="touch-action: none">
+    <div id="scroller" style="overflow: auto; height: 40px"><div id="in-scroller"></div></div>
+</div>
+<div id="none-scroller" style="overflow: auto; height: 40px; touch-action: none"><div id="in-none-scroller"></div></div>
+<div id="has-inline"><span id="inline-none" style="touch-action: none">text</span></div>
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        for (const id of [
+            "plain",
+            "none",
+            "child-of-none",
+            "pan-y-in-pan-x",
+            "auto-in-pan-x-pan-y",
+            "pinch-zoom",
+            "manipulation",
+            "pan-left",
+            "pan-down-pinch-zoom",
+            "scroller",
+            "in-scroller",
+            "in-none-scroller",
+            "inline-none",
+        ])
+            println(`${id}: ${internals.allowedTouchPanning(document.getElementById(id))}`);
+    });
+</script>
